@@ -27,7 +27,7 @@
 
 import { z } from 'zod';
 import type { ContentResult } from './mcp/runtime.js';
-import { ALEXANDRIA_ENRICH_ROUTING } from './alexandria.js';
+import { ALEXANDRIA_ENRICH_ROUTING, SKILLS_ROOT } from './alexandria.js';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -196,6 +196,15 @@ export const findToolsOutputSchema = z
     ...alexandriaEnvelope,
   })
   .describe('One page of the Alexandria catalogue: categories, providers, tools, or one contract.');
+
+export const saveSkillOutputSchema = z
+  .object({
+    success,
+    data: unknown(`The saved skill in \`data.alexandria[0].data\`: id (team:<slug>, owned by the caller's team), skill (its version, enabled, discoverable and authors), warnings, \`path\` (its SKILL.md under ${SKILLS_ROOT}) and a \`nextTool\` that reads it.`),
+    error,
+    ...alexandriaEnvelope,
+  })
+  .describe('A team skill as saved.');
 
 export const feedbackOutputSchema = z
   .object({
@@ -412,6 +421,8 @@ const paperSchema = z.looseObject({
   ids: unknown('Source identifiers by namespace, such as `arxiv`, `doi`, or `pmid`.'),
   title: str('Paper title.'),
   abstract: str('Paper abstract.'),
+  passage: str('Body passage that best matches the query, present only for papers with licensed full text.'),
+  fullTextLicensed: bool('Whether this paper\'s full text is licensed for serving via firecrawl_research_read_paper.'),
   authors: unknown('Authors, as a list of names or a comma-joined string.'),
   categories: z.array(z.string()).nullable().optional().describe('Paper categories, such as `cs.LG`.'),
   createdDate: str('Date the paper was first indexed or published (`YYYY-MM-DD`).'),
@@ -426,7 +437,8 @@ export const researchSearchOutputSchema = z
 
 export const researchPaperOutputSchema = z
   .object({
-    paper: paperSchema.optional().describe('Canonical metadata for the requested paper, absent when it was not found.'),
+    // A direct object property is advertised closed, unlike the array items above, so it is parsed closed too.
+    paper: z.object(paperSchema.shape).optional().describe('Canonical metadata for the requested paper, absent when it was not found.'),
   })
   .describe('Canonical metadata for one paper.');
 
@@ -442,9 +454,90 @@ export const researchReadOutputSchema = z
   .object({
     passages: z
       .array(z.looseObject({ text: str('Passage text.') }))
-      .describe('In-body passages relevant to the question; empty when no full text is indexed.'),
+      .describe('In-body passages relevant to the question; empty when full text is not licensed or not indexed.'),
+    fullText: str('Full-text availability status: `indexed`, `not_licensed`, or `not_indexed`.'),
+    paper: z
+      .object(paperSchema.shape)
+      .optional()
+      .describe('Canonical metadata and served abstract for the paper, when returned by the backend.'),
+    text: str('Reading-order article body page, returned only when `includeText` is true or `offset` is set.'),
+    textOffset: num('Chunk offset where `text` starts.'),
+    textNextOffset: num('Next `offset` to pass to read the following page of `text`; absent on the last page.'),
+    textSource: str('Source of the indexed full text (`pmc`, `publisher`, `biorxiv`, `medrxiv`, or `arxiv`).'),
+    textVersion: str('Version of the indexed full text, such as a PMC version or preprint version.'),
   })
-  .describe('Full-text passages from one paper.');
+  .describe('Full-text passages and optional reading-order text from one paper, with full-text availability status.');
+
+const proteinStatementSchema = z.looseObject({
+  text: str('The statement as UniProt writes it: a location term, a note, or a function description.'),
+  note: bool('True for the free-text note of a location comment.'),
+  molecule: str('The isoform or chain the statement applies to, when UniProt names one.'),
+  topology: str('Membrane topology, on location statements.'),
+  orientation: str('Membrane orientation, on location statements.'),
+  evidence: z
+    .array(
+      z.looseObject({
+        kind: str('`experimental`, `large_scale_experimental`, `author_statement`, `curator_inference`, `by_similarity`, `sequence_analysis`, `imported`, or `untagged`. Only the two experimental kinds are measurements.'),
+        eco: str('Evidence and Conclusion Ontology code, such as `ECO:0000269`.'),
+        paperId: str('Cited paper, such as `pmid:27974379`; accepted by the inspect and read paper tools.'),
+        fromProtein: str('Accession of the related entry a `by_similarity` statement was inferred from.'),
+      })
+    )
+    .nullable()
+    .optional()
+    .describe('What supports the statement, in UniProt order.'),
+});
+
+const proteinCandidateFields = {
+  accession: str('Primary UniProt accession.'),
+  entryName: str('UniProt entry name, such as `KPCB_HUMAN`.'),
+  gene: str('Primary gene name, when UniProt gives one.'),
+  name: str('Recommended full protein name.'),
+  organism: unknown('`{taxonId, scientificName, commonName}` of the source organism.'),
+  matchedBy: str('What the input matched: `accession`, `secondary_accession`, `entry_name`, `gene`, `synonym`, or `name`.'),
+};
+
+export const researchProteinOutputSchema = z
+  .object({
+    success,
+    release: str('UniProt release the answer was read from, such as `2026_04`.'),
+    match: str('`found`, `ambiguous`, or `not_found`.'),
+    // Advertised closed like every direct object property, so it is parsed
+    // closed too: a field the API adds later is dropped here instead of
+    // failing a client that validates against the advertised schema.
+    protein: z
+      .object({
+        ...proteinCandidateFields,
+        synonyms: z.array(z.string()).nullable().optional().describe('Gene synonyms.'),
+        url: str('UniProt entry page.'),
+        subcellularLocation: z.array(proteinStatementSchema).nullable().optional().describe('Curated subcellular location statements.'),
+        function: z.array(proteinStatementSchema).nullable().optional().describe('Curated function statements.'),
+        goCellularComponent: z
+          .array(
+            z.looseObject({
+              id: str('GO term ID, such as `GO:0005759`.'),
+              term: str('GO term name.'),
+              code: str('GO evidence code, such as `IDA`.'),
+              assignedBy: str('Database that assigned the term.'),
+              paperIds: z.array(z.string()).nullable().optional().describe('Papers cited for the term. Empty when none is loaded for it; only GO terms of human entries have paper IDs.'),
+            })
+          )
+          .nullable()
+          .optional()
+          .describe('GO cellular-component terms with experimental evidence codes.'),
+        paperIds: z.array(z.string()).nullable().optional().describe('Every paper ID cited above, deduplicated.'),
+      })
+      .optional()
+      .describe('The entry, when `match` is `found`.'),
+    candidates: z
+      .array(z.looseObject(proteinCandidateFields))
+      .nullable()
+      .optional()
+      .describe('Up to ten entries the input could name, when `match` is `ambiguous`; look one up by its accession.'),
+    candidateCount: num('Total number of candidate entries, when `match` is `ambiguous`.'),
+    notice: str('Attribution and license of the UniProt data.'),
+  })
+  .describe('The curated UniProtKB/Swiss-Prot annotation of one protein, the candidates for an ambiguous name, or no match.');
 
 export const developerSearchOutputSchema = z
   .object({
@@ -496,3 +589,48 @@ export const creditUsageOutputSchema = z
     notice: str('Present when the requested split or daily periods are not available yet; the periods are then calendar-month figures.'),
   })
   .describe('The team credit balance, or historical credit consumption by period.');
+
+// --- src/job-runs.ts tools --------------------------------------------------
+
+export const jobCreateOutputSchema = z
+  .object({
+    success,
+    error,
+    job: unknown('Created opaque job handle summary with `id`, `status`, `concurrencyLimit`, `counts`, `byTag`, `pricing`, and `estimate` (ETA when queued/running).'),
+    ops: unknown('Per-operation receipts and statuses when initial `ops` were supplied.'),
+    data: unknown('Drop-in operation results when initial `ops` ran synchronously.'),
+    export: unknown('Generated export artifact when `export` was requested alongside synchronous initial `ops`.'),
+  })
+  .describe('Created Firecrawl job handle and optional initial operation results.');
+
+export const jobRunOutputSchema = z
+  .object({
+    success,
+    error,
+    job: unknown('Opaque job handle summary with `id`, `status`, `concurrencyLimit`, `counts`, `byTag`, `pricing`, and `estimate` (ETA when queued/running).'),
+    ops: unknown('Per-operation receipts and statuses for the submitted batch.'),
+    data: unknown('Drop-in operation results when `async` is false.'),
+    export: unknown('Generated export artifact when `export` was requested alongside synchronous ops.'),
+  })
+  .describe('Result of enqueuing or executing operations inside a Firecrawl job.');
+
+export const jobStatusOutputSchema = z
+  .object({
+    success,
+    error,
+    job: unknown('Opaque job summary (including `concurrencyLimit` and `estimate` while queued/running) when inspecting one job by `jobId`.'),
+    jobs: unknown('Recent job summaries when listing team jobs without a `jobId`.'),
+    ops: unknown('Job operations (filtered by `tag` and paginated via `offset`/`limit` when provided).'),
+    pagination: unknown('Pagination metadata (`offset`, `limit`, `total`, `hasMore`, `nextOffset`) when inspecting a job.'),
+    exports: unknown('Export artifacts attached to the job, each with `downloadPath` and optional signed `downloadUrl`.'),
+  })
+  .describe('Job status and results for one job, or a list of recent jobs.');
+
+export const jobExportOutputSchema = z
+  .object({
+    success,
+    error,
+    export: unknown('Export artifact metadata (`id`, `format`, `filename`, `bytes`, `rowCount`, `downloadPath`, optional signed `downloadUrl`, and optional inline `content`).'),
+    job: unknown('Updated job summary.'),
+  })
+  .describe('Generated Firecrawl job export metadata and optional inline content.');

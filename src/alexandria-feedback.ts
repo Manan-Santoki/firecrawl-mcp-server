@@ -1,7 +1,9 @@
 import { z } from 'zod';
-import type { FeedbackTokenStore } from './alexandria-feedback-tokens.js';
+import { API_FEEDBACK_REF, LOCAL_FEEDBACK_REF, type FeedbackTokenStore } from './alexandria-feedback-tokens.js';
 
 const detail = z.string().trim().min(1).max(2000);
+// Provider issues that agents also send in capabilityFeedback; such an entry is sent as providerFeedback.
+const PROVIDER_ISSUES = ['insufficient_coverage', 'provider_unavailable'] as const;
 const name = z.string().trim().min(1).max(200);
 export const alexandriaFeedbackFields = {
   requestedWebsite: z
@@ -40,6 +42,7 @@ export const alexandriaFeedbackFields = {
             'incorrect_result',
             'execution_error',
             'other',
+            ...PROVIDER_ISSUES,
           ]),
           why: detail,
           requestedFunctionality: detail.optional(),
@@ -59,7 +62,7 @@ export const alexandriaFeedbackFields = {
   callRatings: z
     .array(
       z.strictObject({
-        ref: z.string().trim().min(1).max(32),
+        ref: z.string().trim().min(1).max(1024),
         rating: z.enum(['good', 'partial', 'bad']),
       })
     )
@@ -105,24 +108,56 @@ export function withAlexandriaFeedbackHint<T>(
   return { ...envelope, feedbackTool: ALEXANDRIA_FEEDBACK_HINT };
 }
 
-/** The session's call tokens and per-call ratings in the shape the feedback API takes; unknown refs are reported back. */
+/**
+ * The session's call tokens and per-call ratings in the shape the feedback API takes. An API
+ * ref is sent as a ref; a local ref is sent as the token this process holds for it, or reported
+ * back when it holds none; any other ref is a signed call token and is sent as one.
+ */
 export function alexandriaFeedbackTokens(
   callRatings: { ref: string; rating: 'good' | 'partial' | 'bad' }[] | undefined,
   store: FeedbackTokenStore
 ) {
-  const rated = new Map<string, 'good' | 'partial' | 'bad'>();
+  const byToken = new Map<string, 'good' | 'partial' | 'bad'>();
+  const byRef = new Map<string, 'good' | 'partial' | 'bad'>();
   const unknownRefs: string[] = [];
   for (const { ref, rating } of callRatings ?? []) {
-    const token = store.tokenForRef(ref);
-    if (token) rated.set(token, rating);
+    if (API_FEEDBACK_REF.test(ref)) {
+      byRef.set(ref, rating);
+      continue;
+    }
+    const token = LOCAL_FEEDBACK_REF.test(ref) ? store.tokenForRef(ref) : ref;
+    if (token) byToken.set(token, rating);
     else unknownRefs.push(ref);
   }
   const tokens = store.tokens();
   return {
     tokens,
-    callRatings: [...rated].map(([token, rating]) => ({ token, rating })),
-    sent: [...new Set([...tokens, ...rated.keys()])],
+    callRatings: [
+      ...[...byToken].map(([token, rating]) => ({ token, rating })),
+      ...[...byRef].map(([ref, rating]) => ({ ref, rating })),
+    ],
+    sent: [...new Set([...tokens, ...byToken.keys()])],
     unknownRefs,
+  };
+}
+
+type SessionFeedback = {
+  providerFeedback?: { name: string; issue: string; why: string }[];
+  capabilityFeedback?: { name: string; provider: string; issue: string; why: string }[];
+};
+
+/** Moves capabilityFeedback entries that carry a provider issue to providerFeedback, naming the capability in why. */
+export function withProviderIssuesAsProviderFeedback<T extends SessionFeedback>(feedback: T): T {
+  const moved = (feedback.capabilityFeedback ?? []).filter((entry) => (PROVIDER_ISSUES as readonly string[]).includes(entry.issue));
+  if (!moved.length) return feedback;
+  const capabilityFeedback = feedback.capabilityFeedback!.filter((entry) => !moved.includes(entry));
+  return {
+    ...feedback,
+    capabilityFeedback: capabilityFeedback.length ? capabilityFeedback : undefined,
+    providerFeedback: [
+      ...(feedback.providerFeedback ?? []),
+      ...moved.map(({ provider, name, issue, why }) => ({ name: provider, issue, why: `${name}: ${why}`.slice(0, 2000) })),
+    ],
   };
 }
 
@@ -132,4 +167,13 @@ export const alexandriaSessionFeedbackSchema = z.strictObject({
   ...alexandriaFeedbackFields,
   requestedWebsite: alexandriaFeedbackFields.requestedWebsite.unwrap(),
   rationale: detail,
-});
+}).refine(
+  (value) =>
+    (value.providerFeedback?.length ?? 0) +
+      (value.capabilityFeedback ?? []).filter((entry) => (PROVIDER_ISSUES as readonly string[]).includes(entry.issue)).length <=
+    20,
+  {
+    path: ['providerFeedback'],
+    message: 'providerFeedback takes at most 20 entries, counting capabilityFeedback entries with a provider issue (insufficient_coverage, provider_unavailable)',
+  }
+);
