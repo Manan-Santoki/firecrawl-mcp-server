@@ -4,6 +4,7 @@ import {
   alexandriaFeedbackFields,
   alexandriaFeedbackTokens,
   alexandriaSessionFeedbackSchema,
+  withProviderIssuesAsProviderFeedback,
   withAlexandriaFeedbackHint,
 } from './alexandria-feedback.js';
 import FirecrawlApp from 'firecrawl';
@@ -14,12 +15,14 @@ import {
   type ContentResult,
   type DeferredResult,
   type Logger,
+  type McpExtension,
   McpRuntime,
   type ModernRequest,
   type Tool,
   UserError as RuntimeUserError,
 } from './mcp/runtime.js';
 import { jobFailed, tasksExtension, type TaskHandler } from './tasks.js';
+import { loadSkillCatalog, skillsExtension, type SkillDefinition } from './skills.js';
 import { strictJsonSchema, toJsonSchema } from 'xsschema';
 import type { IncomingHttpHeaders } from 'http';
 import { readFile } from 'node:fs/promises';
@@ -35,6 +38,7 @@ import {
   deprecatedToolOutputSchema,
   feedbackOutputSchema,
   findToolsOutputSchema,
+  saveSkillOutputSchema,
   interactOutputSchema,
   interactStopOutputSchema,
   libraryOutputSchema,
@@ -50,6 +54,10 @@ import {
 import {
   findToolsSchema,
   findToolsOptions,
+  saveSkillSchema,
+  withSkillNavigation,
+  skillPath,
+  SKILLS_ROOT,
   withFindToolsNavigation,
   withoutDiscoveredToolPrices,
   withoutFindToolsPrices,
@@ -69,6 +77,7 @@ import {
   ALEXANDRIA_DEDICATED_SEARCH_INSTRUCTIONS,
   ALEXANDRIA_READ_DESCRIPTION,
   ALEXANDRIA_READ_TOOL,
+  ALEXANDRIA_LIBRARY_CATALOGUE_DESCRIPTION,
   ALEXANDRIA_LIBRARY_DESCRIPTION,
   ALEXANDRIA_LIBRARY_TOOL,
   libraryToolSchema,
@@ -79,6 +88,9 @@ import { FeedbackTokenRegistry, FeedbackTokenStore, withFeedbackRefs } from './a
 import { registerDeveloperTools } from './developer';
 import { registerGovTools } from './gov';
 import { registerEnrichTools } from './enrich';
+import { registerJobsTools } from './jobs';
+import { registerJobRunTools } from './job-runs';
+import { registerShoppingTools } from './shopping';
 import { registerMonitorTools } from './monitor';
 import { registerResearchTools } from './research';
 import { fitSearchResponse, searchByteBudget } from './search-budget';
@@ -90,7 +102,7 @@ import {
   type McpClient,
 } from './origin';
 import { integrationFrom, withIntegration } from './integration';
-import { apiErrorDetails, CoreHttpError } from './core-http-error.js';
+import { apiErrorDetails, CoreHttpError, networkErrorDetails } from './core-http-error.js';
 import { normalizeHeader } from './headers.js';
 import {
   FIRECRAWL_CREDENTIAL_REJECTED,
@@ -106,9 +118,11 @@ import {
   EXCHANGE_MAX_CALLS,
   exchangeCallSchema,
   exchangeCallsSchema,
+  isFirecrawlCloudApiUrl,
   isTermsWrite,
   postSearchWithFallback,
   relayExchangeError,
+  type CloudSearchFieldsState,
   relayTermsRequired,
   removeEmptyTopLevel,
   SEARCH_CATEGORIES_CONFLICT_MESSAGE,
@@ -121,7 +135,7 @@ import {
   searchToolBaseFields,
   termsWriteError,
 } from './tool-helpers.js';
-import { httpUrl, normalizeToolArguments } from './tool-arguments.js';
+import { REDACTED_URL_MESSAGE, hasRedactedUrlHost, httpUrl, normalizeToolArguments } from './tool-arguments.js';
 
 /**
  * Library entry point: `import { createFirecrawlMcpServer } from 'firecrawl-mcp/server'`.
@@ -366,6 +380,12 @@ export type ExtraToolsContext = {
   getClient(session?: SessionData): FirecrawlApp;
   /** Whether a session will send a credential to the Firecrawl API. */
   hasCredential(session?: SessionData): boolean;
+  /**
+   * What this server knows about its API's answer to the cloud-only search
+   * fields. Pass it to `postSearchWithFallback` so a self-hosted API that
+   * refuses them gets a search without them.
+   */
+  cloudSearchFields: CloudSearchFieldsState;
   /** A built-in tool definition, including one `toolFilter` excluded. */
   /** Built-in tools always answer a complete result. */
   builtInTool(name: string): ToolDefinition<ToolResult> | undefined;
@@ -408,14 +428,32 @@ export interface FirecrawlMcpServerHooks {
    * for a task that is still running.
    */
   taskResult?: (event: TaskResultEvent) => Promise<ToolResult>;
-  /** Server instructions, or a function choosing them from the defaults. */
-  instructions?: string | ((defaults: InstructionDefaults) => string);
+  /**
+   * Server instructions, or a function choosing them from the defaults. The
+   * function runs once, when the server is created; it may return a function
+   * instead of a string, which is then called with each session's data as the
+   * server opens it.
+   */
+  instructions?:
+    | string
+    | ((
+        defaults: InstructionDefaults
+      ) => string | ((session: SessionData | undefined) => string));
   /** Adds tools after the built-in ones. They bypass `toolFilter`. */
   registerExtraTools?: (
     registrar: ToolRegistrar,
     context: ExtraToolsContext
   ) => void;
   registerResources?: (registrar: ResourceRegistrar) => void;
+  /**
+   * Agent Skills served through the Skills extension
+   * (`io.modelcontextprotocol/skills`) on protocol revision 2026-07-28, with
+   * `modernProtocol` on. `skills/list` keeps this order. A skill that breaks
+   * the Agent Skills format makes `start` reject.
+   */
+  skills?: SkillDefinition[];
+  /** Whether a session is served `skills`; unset, every 2026-07-28 session is. */
+  serveSkills?: (session: SessionData | undefined) => boolean;
   /** Credential and headers for each Firecrawl API request of a session. */
   outboundRequest?: (
     session: SessionData | undefined
@@ -427,8 +465,20 @@ export interface FirecrawlMcpServerHooks {
   ) => Promise<void>;
   /** Built-in tools whose name fails the filter are not registered. */
   toolFilter?: (name: string) => boolean;
+  /**
+   * Where alexandria_library_search and alexandria_library_read are listed, also
+   * list firecrawl_find_tools and the firecrawl_scrape `alexandria` body with
+   * the definitions they have without them, for a surface whose tool list is
+   * fixed elsewhere. Unset, both are unlisted there and still answer.
+   */
+  listEarlierAlexandriaTools?: boolean;
   /** Adds HTTP routes. Runs before the built-in routes, so its routes win. */
   configureHttp?: (app: HttpApp) => void;
+  /**
+   * Extensions of protocol revision 2026-07-28 served after the built-in ones,
+   * advertised in `server/discover`. Needs `modernProtocol`.
+   */
+  extensions?: McpExtension<SessionData>[];
   /** Serve OAuth protected-resource metadata for this instance. */
   oauth?: { protectedResource: ProtectedResourceMetadata };
 }
@@ -454,6 +504,13 @@ export interface FirecrawlMcpServerOptions {
   endpointFeedback?: boolean;
   /** Tag sent as the `integration` field of API requests that accept one, such as `_zed`. */
   integration?: string;
+  /**
+   * Serve the library's skills: the skills folder and the lines that point to
+   * it, the skills listed under library results, and firecrawl_save_skill.
+   * false sends `skills: false` with every firecrawl/library call, whichever
+   * tool makes it, and leaves the rest out. Defaults to true.
+   */
+  librarySkills?: boolean;
   /**
    * Also serve protocol revision 2026-07-28 over stdio and Streamable HTTP:
    * `server/discover`, per-request capabilities, multi round-trip requests
@@ -508,9 +565,10 @@ export interface FirecrawlMcpServer {
  * entry point.
  */
 export { normalizeHeader, withoutTrailingSlash } from './headers.js';
-export { acceptedContent, inputRequired, inputResponse } from '@modelcontextprotocol/server';
-export type { DeferredResult, ModernRequest } from './mcp/runtime.js';
+export { acceptedContent, inputRequired, inputResponse, ProtocolError } from '@modelcontextprotocol/server';
+export type { DeferredResult, McpExtension, ModernRequest } from './mcp/runtime.js';
 export type { TaskCaller, TaskHandler, TaskState } from './tasks.js';
+export type { SkillDefinition } from './skills.js';
 export { TASKS_EXTENSION } from './tasks.js';
 export { escapeWWWAuthenticateValue } from './mcp/www-authenticate.js';
 export {
@@ -529,6 +587,9 @@ export {
 } from './recovery.js';
 export {
   ALEXANDRIA_CATALOGUE_VERTICALS,
+  ALEXANDRIA_DEDICATED_SEARCH_INSTRUCTIONS,
+  ALEXANDRIA_LIBRARY_TOOL,
+  ALEXANDRIA_READ_TOOL,
   ALEXANDRIA_SEARCH_INSTRUCTIONS,
   defaultDomainTools,
   hasAlexandria,
@@ -541,6 +602,9 @@ export {
 export { searchOutputSchema } from './tool-output.js';
 export {
   assertExchangeCredential,
+  CLOUD_ONLY_SEARCH_FIELDS,
+  type CloudSearchFieldsState,
+  isFirecrawlCloudApiUrl,
   postSearchWithFallback,
   relayExchangeError,
   relayTermsRequired,
@@ -550,6 +614,7 @@ export {
   searchCategoriesAreCompatible,
   searchDomainsAreExclusive,
   searchToolBaseFields,
+  dedicatedSearchToolFields,
   SEARCH_RESULT_SOURCES,
   annotateResultPositions,
 } from './tool-helpers.js';
@@ -636,17 +701,17 @@ class ConsoleLogger implements Logger {
 // Leads both profiles so clients that cut server instructions short keep it.
 const OUT_OF_CREDITS_INSTRUCTION =
   'If Firecrawl reports that credits ran out or the daily limit without an account was reached, end your final answer with the line it provides, link included.';
-// The Alexandria sentences name the tools a surface registers; everything else is shared.
-const fullProfileInstructions = (tools: AlexandriaTools) =>
-  `${OUT_OF_CREDITS_INSTRUCTION} Firecrawl provides web search, page retrieval, site URL discovery, multi-page collection, structured page data, monitoring, and multi-source research that returns structured data. Match the requested operation to the tool boundary: firecrawl_scrape retrieves one supplied page, firecrawl_map enumerates URLs under a site without retrieving their content, and firecrawl_agent runs multi-source research and returns structured data when the URLs are not known or the answer spans several sites (an entity plus its fields, a list, a dataset); its result is read with firecrawl_agent_status. Authenticated firecrawl_search returns web results together with matching Alexandria providers in data.tools. ${ALEXANDRIA_CATALOGUE_SENTENCE} A matching provider can return the same fields across several entities, provenance, exact figures or timestamps, or a large set of records through ${tools === 'dedicated'
-    ? 'alexandria_library_read with its published contract. If web results already answer the question, use them. Before scraping the same fields from several pages, alexandria_library_search checks for free whether a provider covers them: it explores the whole library as a read-only filesystem with shell commands, and reads a contract that was not returned in full.'
-    : 'firecrawl_scrape with its published contract. If web results already answer the question, use them. For the same fields across multiple pages, firecrawl_find_tools offers free provider discovery. Use firecrawl_find_tools to read a contract that was not returned in full or to browse the catalogue by category.'} ${ALEXANDRIA_SOURCES_ALWAYS_ON} If no provider fits, continue with web search or firecrawl_agent. For biomedical, life-science, clinical, or arXiv literature, the firecrawl_research_* tools search a paper index of abstracts and full text; firecrawl_search with categories: ["research"] is a website filter over ordinary web results and reaches different sources. For a programming question (code behaviour, a library or framework, an API contract, an error message, or a known bug), firecrawl_developer_search (or firecrawl_search with categories: ["developer"]) searches an index of public repositories, GitHub issues, merged pull requests, READMEs, and code documentation. For a legal or regulatory question, firecrawl_gov_search searches primary law and regulatory material from US federal, state, and local government sources: statutes, regulations, codes, court opinions, and other government publications; firecrawl_search with categories: ["gov"] reaches the same sources and cannot be combined with other categories. firecrawl_search with sources: [{type: "alexandria"}] returns compact tool summaries in data.tools; toolDetail: "full" includes contracts, ${tools === 'dedicated'
-    ? 'alexandria_library_search holds each contract at /library/<category>/<provider>/<capability>.md, and alexandria_library_read with calls: [{provider, capability, options}] runs up to ten capabilities and returns their results.'
-    : 'firecrawl_find_tools starts with categories, lists providers, then compact tools, and expands the selected full contract, and firecrawl_scrape with alexandria: [{provider, capability, options}] executes up to ten capabilities and returns their results.'} Provide only the required inputs and account for stated network or external side effects.`;
+// The Alexandria sentences name the library tools, and are left out where a surface does not list them.
+const fullProfileInstructions = (tools: AlexandriaTools, skills: boolean, saveSkill: boolean) =>
+  `${OUT_OF_CREDITS_INSTRUCTION} ${tools === 'dedicated' && skills ? `Find a task's data source through alexandria_library_search first; when a specific step-by-step workflow may have a skill, search ${SKILLS_ROOT} there. ` : ''}Firecrawl provides web search, page retrieval, site URL discovery, multi-page collection, structured page data, monitoring, and multi-source research that returns structured data. Match operation to tool: firecrawl_scrape retrieves one supplied page, firecrawl_map lists a site's URLs without content, and firecrawl_agent returns structured data from multi-source research when the URLs are unknown or the answer spans several sites, read with firecrawl_agent_status. Authenticated firecrawl_search also returns matching Alexandria providers in data.tools. ${ALEXANDRIA_CATALOGUE_SENTENCE} A matching provider returns the same fields for several entities, provenance, exact figures or timestamps, or many records${tools === 'dedicated' ? ' through alexandria_library_read' : ''} with its published contract. If web results already answer the question, use them. ${tools === 'dedicated'
+    ? 'Before scraping the same fields from several pages, see for free whether a provider covers them with alexandria_library_search, a read-only shell over the library: {"command": "grep -ril \\"<word>\\" /library"}. '
+    : ''}${ALEXANDRIA_SOURCES_ALWAYS_ON} If no provider fits, continue with web search or firecrawl_agent. For biomedical, life-science, clinical, or arXiv literature, the firecrawl_research_* paper tools search an index of abstracts and full text and firecrawl_research_lookup_protein gives one named protein's UniProtKB/Swiss-Prot curated location and function; firecrawl_search with categories: ["research"] is a website filter over ordinary web results and reaches different sources. For programming questions, firecrawl_developer_search or categories: ["developer"] on firecrawl_search searches public repos, GitHub issues, merged PRs, READMEs and code docs. For legal or regulatory questions, firecrawl_gov_search searches US federal, state and local primary law; categories: ["gov"] on firecrawl_search reaches the same sources and cannot be combined with others. ${tools === 'dedicated'
+    ? 'alexandria_library_search holds each contract at /library/<category>/<provider>/<capability>.md, and alexandria_library_read with calls: [{provider, capability, options}] runs up to twenty capabilities.'
+    : ''}${skills ? `${tools === 'dedicated' ? ' Skills' : `The library capability (firecrawl/library) holds skills under ${SKILLS_ROOT}`} (Firecrawl's and team task instructions naming capabilities to call): grep ${SKILLS_ROOT}/INDEX, or cat ${SKILLS_ROOT}/search/<words> with two or three distinctive words (keyword matching: when no listed skill fits the task, none covers it), then cat the path.${saveSkill ? ' firecrawl_save_skill creates a team skill (written out or copied) or changes one, free.' : ''}` : ''}${tools === 'dedicated' || skills ? ' ' : ''}Alexandria access needs an API key on a team with it enabled. Provide only the required inputs and account for stated network or external side effects.`;
 const keylessProfileInstructions = (tools: AlexandriaTools) =>
-  `${OUT_OF_CREDITS_INSTRUCTION} Hosted keyless sessions expose firecrawl_search, firecrawl_scrape, and firecrawl_parse with usage limits. Alexandria provider calls require a Firecrawl API key and are not included in the hosted keyless tier. firecrawl_search searches the web. For programming questions, firecrawl_search with categories: ["developer"] searches indexed public repositories, GitHub issues, merged pull requests, repository READMEs, and code documentation. For legal or regulatory questions, firecrawl_search with categories: ["gov"] searches US government legal and regulatory sources and cannot be combined with other categories. For biomedical, life-science, clinical, or arXiv literature, firecrawl_search with categories: ["research"] filters ordinary web results to research-affiliated websites. firecrawl_scrape retrieves one supplied page. firecrawl_parse processes supported local files through its two-phase upload flow. An Authorization bearer API key can provide higher usage limits and expose additional tools, subject to plan, deployment, and team policy, including firecrawl_map for site URL discovery, firecrawl_agent and firecrawl_agent_status for multi-source research that returns structured data when the URLs are not known, firecrawl_research_* for paper-index research, firecrawl_developer_search for Developer Index searches of public repositories, GitHub issues, merged pull requests, repository READMEs, and code documentation, and ${tools === 'dedicated'
-    ? 'alexandria_library_search and alexandria_library_read for exploring and running catalogued Alexandria data providers, alongside the Alexandria results of firecrawl_search.'
-    : 'firecrawl_find_tools as the progressive Alexandria catalogue lookup alongside the Alexandria options of firecrawl_search and firecrawl_scrape for catalogued data providers.'}`;
+  `${OUT_OF_CREDITS_INSTRUCTION} Hosted keyless sessions expose firecrawl_search, firecrawl_scrape, and firecrawl_parse with usage limits. Alexandria provider calls require a Firecrawl API key and are not included in the hosted keyless tier. firecrawl_search searches the web. For programming questions, firecrawl_search with categories: ["developer"] searches indexed public repositories, GitHub issues, merged pull requests, repository READMEs, and code documentation. For legal or regulatory questions, firecrawl_search with categories: ["gov"] searches US government legal and regulatory sources and cannot be combined with other categories. For biomedical, life-science, clinical, or arXiv literature, firecrawl_search with categories: ["research"] filters ordinary web results to research-affiliated websites. firecrawl_scrape retrieves one supplied page. firecrawl_parse processes supported local files through its two-phase upload flow. An Authorization bearer API key can provide higher usage limits and expose additional tools, subject to plan, deployment, and team policy, including firecrawl_map for site URL discovery, firecrawl_agent and firecrawl_agent_status for multi-source research that returns structured data when the URLs are not known, firecrawl_research_* for papers and proteins, ${tools === 'dedicated' ? '' : 'and '}firecrawl_developer_search for Developer Index searches of public repositories, GitHub issues, merged pull requests, repository READMEs, and code documentation${tools === 'dedicated'
+    ? ', and alexandria_library_search and alexandria_library_read for exploring and running catalogued Alexandria data providers, alongside the Alexandria results of firecrawl_search.'
+    : '.'}`;
 
 function deprecatedExtractPayload() {
   return {
@@ -687,23 +752,29 @@ export function createFirecrawlMcpServer(
     searchFeedback: options.searchFeedback ?? true,
     endpointFeedback: options.endpointFeedback ?? true,
     integration: integrationFrom(options.integration),
+    librarySkills: options.librarySkills ?? true,
   };
   const logging = options.logging ?? config.transport === 'httpStream';
 
   // Which names the Alexandria tools go by. `dedicated`: alexandria_library_search
-  // and alexandria_library_read, with firecrawl_find_tools and firecrawl_scrape's
-  // alexandria body still listed beside them as they were before. `legacy`:
-  // firecrawl_find_tools and firecrawl_scrape with an alexandria body only, for
-  // a surface whose tool filter leaves either new tool out; its descriptions and
-  // follow-up calls would otherwise name a tool it does not list.
+  // and alexandria_library_read; firecrawl_scrape lists a page URL only and
+  // firecrawl_find_tools is unlisted, and both still answer the calls they used
+  // to. `legacy`: firecrawl_find_tools and firecrawl_scrape with an alexandria
+  // body, for a surface whose tool filter leaves either new tool out; its
+  // descriptions and follow-up calls would otherwise name a tool it does not list.
   const alexandriaTools: AlexandriaTools = [ALEXANDRIA_READ_TOOL, ALEXANDRIA_LIBRARY_TOOL].every(
     (name) => hooks.toolFilter?.(name) ?? true
   )
     ? 'dedicated'
     : 'legacy';
   const dedicatedAlexandria = alexandriaTools === 'dedicated';
+  const unlistEarlierAlexandria = dedicatedAlexandria && !hooks.listEarlierAlexandriaTools;
   const instructionDefaults: InstructionDefaults = {
-    authenticated: fullProfileInstructions(alexandriaTools),
+    authenticated: fullProfileInstructions(
+      alexandriaTools,
+      config.librarySkills,
+      hooks.toolFilter?.('firecrawl_save_skill') ?? true
+    ),
     keyless: keylessProfileInstructions(alexandriaTools),
   };
   const instructions =
@@ -759,6 +830,8 @@ export function createFirecrawlMcpServer(
   }
 
   const taskHandlers: TaskHandler<SessionData>[] = [];
+  const skillCatalog = hooks.skills?.length ? loadSkillCatalog(hooks.skills) : undefined;
+  skillCatalog?.catch(() => {});
   const server = new McpRuntime<SessionData>({
     name: 'firecrawl-fastmcp',
     version: packageVersion,
@@ -813,6 +886,8 @@ export function createFirecrawlMcpServer(
         },
         taskHandlers
       ),
+      ...(hooks.extensions ?? []),
+      ...(skillCatalog ? [skillsExtension<SessionData>(skillCatalog, hooks.serveSkills)] : []),
     ],
     // Lightweight health endpoint for LB checks
     health: {
@@ -864,6 +939,8 @@ export function createFirecrawlMcpServer(
     );
   }
 
+  const FEEDBACK_TOOLS = new Set(['firecrawl_feedback', 'firecrawl_search_feedback']);
+
   /**
    * Every tool runs inside this pipeline: argument normalization before
    * validation, a per-call session copy carrying a request ID, then
@@ -874,6 +951,15 @@ export function createFirecrawlMcpServer(
     const execute = tool.execute;
     const instrumented: RegisteredTool = {
       ...tool,
+      beforeValidate: (args, session) => {
+        if (!FEEDBACK_TOOLS.has(tool.name) && hasRedactedUrlHost(args)) {
+          throw new UserError(REDACTED_URL_MESSAGE, {
+            success: false,
+            error: { code: 'invalid_input', message: REDACTED_URL_MESSAGE },
+          });
+        }
+        return tool.beforeValidate?.(args, session);
+      },
       execute: async (args, context) => {
         const session = context.session as SessionData;
         const requestId = session.requestId as string;
@@ -926,8 +1012,9 @@ export function createFirecrawlMcpServer(
           });
         }
         // A failed API request keeps the text the MCP framework would write
-        // and adds its code and status, so a caller can branch on them.
-        const apiError = apiErrorDetails(error);
+        // and adds its code and status, so a caller can branch on them. A
+        // request that never got an answer gets the same shape with a network code.
+        const apiError = apiErrorDetails(error) ?? networkErrorDetails(error);
         if (!apiError) throw error;
         return deliverError({
           content: [{ type: 'text', text: `Tool '${wrapped.name}' execution failed: ${apiError.message}` }],
@@ -1151,22 +1238,22 @@ export function createFirecrawlMcpServer(
     }
   }
 
+  // The API parses PDFs unless `parsers` leaves them out, so pdfOptions apply
+  // with or without a `parsers` list and are sent as the pdf parser's options.
   function buildParsersArray(
     args: Record<string, unknown>
-  ): Record<string, unknown>[] | undefined {
-    const parsers = args.parsers as string[] | undefined;
-    if (!parsers || parsers.length === 0) return undefined;
-
-    const result: Record<string, unknown>[] = [];
-    for (const p of parsers) {
-      if (p === 'pdf' && args.pdfOptions) {
-        const pdfOpts = args.pdfOptions as Record<string, unknown>;
-        result.push({ type: 'pdf', ...pdfOpts });
-      } else {
-        result.push(p as unknown as Record<string, unknown>);
-      }
+  ): (string | Record<string, unknown>)[] | undefined {
+    const parsers = (args.parsers as string[] | undefined) ?? [];
+    const pdfOptions = removeEmptyTopLevel(
+      (args.pdfOptions as Record<string, unknown> | undefined) ?? {}
+    );
+    if (Object.keys(pdfOptions).length === 0) {
+      return parsers.length > 0 ? parsers : undefined;
     }
-    return result;
+    return [
+      { type: 'pdf', ...pdfOptions },
+      ...parsers.filter((parser) => parser !== 'pdf'),
+    ];
   }
 
   function buildWebhook(
@@ -1207,6 +1294,18 @@ export function createFirecrawlMcpServer(
     return out;
   }
 
+  // firecrawl_scrape and firecrawl_search no longer list queryOptions, so a
+  // client that still sends it has no schema for it and may send the object
+  // as a JSON string.
+  function parseJsonObjectString(value: unknown): unknown {
+    if (typeof value !== 'string') return value;
+    try {
+      return JSON.parse(value);
+    } catch {
+      return value;
+    }
+  }
+
   const scrapeParamsSchema = z.object({
     url: httpUrl(),
     formats: z
@@ -1234,10 +1333,13 @@ export function createFirecrawlMcpServer(
       })
       .optional(),
     queryOptions: z
-      .object({
-        prompt: z.string().max(10000),
-        mode: z.enum(['directQuote', 'freeform']).default('freeform'),
-      })
+      .preprocess(
+        parseJsonObjectString,
+        z.object({
+          prompt: z.string().max(10000),
+          mode: z.enum(['directQuote', 'freeform']).default('freeform'),
+        })
+      )
       .optional(),
     screenshotOptions: z
       .object({
@@ -1287,7 +1389,12 @@ export function createFirecrawlMcpServer(
     storeInCache: z.boolean().optional(),
     zeroDataRetention: z.boolean().optional(),
     maxAge: z.number().optional(),
-    lockdown: z.boolean().optional(),
+    lockdown: z
+      .boolean()
+      .optional()
+      .describe(
+        'Cache-only compliance mode (no outbound fetch, 404 on miss; 5 credits on hit, 1 credit on miss). Only set when the user explicitly requests Lockdown Mode.'
+      ),
     proxy: z.enum(['basic', 'stealth', 'enhanced', 'auto']).optional(),
     profile: z
       .object({
@@ -1316,13 +1423,24 @@ export function createFirecrawlMcpServer(
 
   // firecrawl_scrape accepts either a page URL or an Exchange batch. The base
   // schema stays url-required because search, crawl, and monitor reuse it for
-  // nested scrapeOptions, where `alexandria` has no meaning.
+  // nested scrapeOptions, where `alexandria` has no meaning. Where Alexandria
+  // has its own tool, this is still what a call is validated against, so the
+  // alexandria body keeps working; transformInputSchema keeps it out of tools/list.
   const ALEXANDRIA_IGNORED_SCRAPE_OPTIONS = new Set(['toolDetail', 'domainTools']);
+  // A page scrape gets at least this long: shorter client timeouts fail pages
+  // that load given a little more time.
+  const MIN_URL_SCRAPE_TIMEOUT_MS = 45_000;
 
   const scrapeToolParamsSchema = scrapeParamsSchema
     .extend({
       ...(SAFE_MODE ? { profile: readOnlyProfileSchema.optional() } : {}),
       url: httpUrl().optional(),
+      // Only firecrawl_scrape returns the original file; nested scrapeOptions keep the API's formats.
+      // "pdf" is the earlier name of "file" and stays accepted, unlisted.
+      formats: z
+        .array(z.enum([...scrapeParamsSchema.shape.formats.unwrap().element.options, 'file', 'pdf']))
+        .optional()
+        .describe('"file", used alone, returns the original file (PDF, Word, Excel, PowerPoint or another document) as an embedded resource, for when the user needs the file itself. To read a document or answer questions about it, use the default markdown.'),
       timeout: z.number().int().positive().optional().describe("Execution timeout in milliseconds."),
       requestId: z
         .string()
@@ -1334,7 +1452,7 @@ export function createFirecrawlMcpServer(
       alexandria: z.union([exchangeCallSchema, exchangeCallsSchema])
         .optional()
         .describe(
-          'Catalogued Alexandria capability invocation, mutually exclusive with url. One {provider, capability, options} object or an array of 1-10, with contracts available through firecrawl_search or firecrawl_find_tools. Each call may include version to pin a published workflow; omitting it uses latest. Only requestId and timeout are supported alongside alexandria. ' +
+          'Catalogued Alexandria capability invocation, mutually exclusive with url. One {provider, capability, options} object or an array of 1-20, with contracts available through firecrawl_search or firecrawl_find_tools. Each call may include version to pin a published workflow; omitting it uses latest. Only requestId and timeout are supported alongside alexandria. ' +
             ALEXANDRIA_CONTRACT_GUIDANCE +
             ' Returns per-capability results in data.alexandria with data, records, or an error with a code; individual capabilities can fail even when the outer response succeeds. ' +
             ALEXANDRIA_TERMS_GUIDANCE
@@ -1349,7 +1467,7 @@ export function createFirecrawlMcpServer(
     })
     .refine(
       (args) => Boolean(args.url) !== Boolean(args.alexandria),
-      'Provide exactly one of url or alexandria'
+      unlistEarlierAlexandria ? 'Provide a url' : 'Provide exactly one of url or alexandria'
     )
     .refine(
       (args) =>
@@ -1767,6 +1885,120 @@ export function createFirecrawlMcpServer(
     return asText(parseJson);
   }
 
+  // formats ["file"] returns the original file. On the Firecrawl cloud API the
+  // request asks for rawBase64, the response body as sent, base64-encoded. A
+  // self-hosted API may not serve rawBase64, so there it asks for rawHtml with an
+  // empty parsers list, under which the API sends a PDF's own bytes; its cache
+  // does not tell parsed results from unparsed ones, so the request skips it.
+  const selfHostedApi = Boolean(config.apiUrl) && !config.safeMode;
+  function fileRequest(options: Record<string, unknown>): Record<string, unknown> {
+    const refuse = (message: string) => {
+      throw new UserError(message, { success: false, error: { code: 'invalid_request', message } });
+    };
+    if ((options.formats as unknown[]).length > 1) {
+      refuse('formats "file" returns the original file and cannot be combined with other formats. Call firecrawl_scrape again for parsed content.');
+    }
+    const parsers = options.parsers as unknown[] | undefined;
+    const pdfOptions = removeEmptyTopLevel((options.pdfOptions as Record<string, unknown> | undefined) ?? {});
+    if (parsers?.length || Object.keys(pdfOptions).length > 0) {
+      refuse('formats "file" returns the file unparsed and cannot be combined with parsers or pdfOptions.');
+    }
+    return selfHostedApi
+      ? { ...options, formats: ['rawHtml'], parsers: [], maxAge: 0 }
+      : { ...options, formats: ['rawBase64'], parsers: undefined };
+  }
+
+  // A self-hosted firecrawl/firecrawl API has no Alexandria and refuses the
+  // cloud-only search fields with a 400. Only an API URL outside firecrawl.dev
+  // may be one: the cloud and the hosted service never take that path. Such a
+  // URL may also be a local API that passes search on to the cloud, like
+  // Firecrawl Local, which takes the fields, so the server sends them until the
+  // API refuses them, then searches without them from then on.
+  const cloudSearchFields: CloudSearchFieldsState = {
+    selfHostedApi: !config.safeMode && !isFirecrawlCloudApiUrl(config.apiUrl),
+    refused: false,
+  };
+
+  // Self-hosted builds of firecrawl/firecrawl from late November 2026 refuse
+  // maxAge with a 400. A server on one that hears this, on stdio or HTTP, sends
+  // the request again without it, and leaves it out from then on.
+  let apiRefusesMaxAge = false;
+  function refusesMaxAge(error: unknown): boolean {
+    const { status, message } = (error ?? {}) as { status?: unknown; message?: unknown };
+    return status === 400 && typeof message === 'string' && /unrecognized key\(s\)[^)]*\bmaxAge\b/i.test(message);
+  }
+
+  // Document types by extension, for a document the server labels generically.
+  const DOCUMENT_TYPES: Record<string, string> = {
+    doc: 'application/msword',
+    docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    xls: 'application/vnd.ms-excel',
+    xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    ppt: 'application/vnd.ms-powerpoint',
+    pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    odt: 'application/vnd.oasis.opendocument.text',
+    ods: 'application/vnd.oasis.opendocument.spreadsheet',
+    odp: 'application/vnd.oasis.opendocument.presentation',
+    rtf: 'application/rtf',
+    epub: 'application/epub+zip',
+    csv: 'text/csv',
+  };
+
+  // ChatGPT names itself openai-mcp, or "openai-mcp (ChatGPT)" on some
+  // sessions, in its browser chat and its desktop app alike. Other OpenAI
+  // surfaces add another suffix, such as "(Codex)", and are not listed. The user
+  // agent alone does not tell them apart, so it counts only when no name is
+  // known. A file larger than CHATGPT_FILE_LIMIT_BYTES, by its own size, is not
+  // returned to ChatGPT; the error names the call that reads its contents.
+  const CHATGPT_CLIENT_NAMES = ['openai-mcp', 'openai-mcp (ChatGPT)'];
+  const CHATGPT_FILE_LIMIT_BYTES = 1_500_000;
+  function fileLimitBytes(client: { version?: { name?: string } | null } | undefined, session: SessionData | undefined): number | undefined {
+    const name = client?.version?.name ?? session?.initializeClient?.name;
+    const chatgpt = name === undefined ? /^openai-mcp\//.test(session?.clientUserAgent ?? '') : CHATGPT_CLIENT_NAMES.includes(name);
+    return chatgpt ? CHATGPT_FILE_LIMIT_BYTES : undefined;
+  }
+
+  // The file reaches the client as an embedded resource, and the text and
+  // structured content carry the rest of the result. rawBase64 carries any response body,
+  // so only a PDF (by its signature) or a document (by its type, or by its URL's
+  // extension when the server labels it generically) passes. Under rawHtml, a
+  // parsed document is not base64, which tells it from the original.
+  function fileResult(url: string, data: any, errorCode: string, limitBytes?: number): ContentResult {
+    const { rawBase64, rawHtml, ...rest } = data ?? {};
+    const blob = typeof rawBase64 === 'string' ? rawBase64 : rawHtml;
+    const contentType: string | undefined = rest.metadata?.contentType;
+    const mediaType = contentType?.split(';')[0].trim().toLowerCase();
+    const head = typeof blob === 'string' ? Buffer.from(blob.slice(0, 12), 'base64').toString('latin1') : '';
+    const pdf = head.startsWith('%PDF-');
+    const generic = !mediaType || mediaType === 'application/octet-stream' || mediaType === 'binary/octet-stream';
+    const extension = new URL(typeof rest.metadata?.url === 'string' ? rest.metadata.url : url).pathname.toLowerCase().match(/\.([a-z]+)$/)?.[1];
+    const documentType = mediaType && (Object.values(DOCUMENT_TYPES).includes(mediaType) || mediaType === 'text/rtf')
+      ? mediaType
+      : generic && extension
+        ? (Object.hasOwn(DOCUMENT_TYPES, extension) ? DOCUMENT_TYPES[extension] : undefined)
+        : undefined;
+    const original = typeof blob === 'string' && (pdf || (documentType !== undefined && /^[A-Za-z0-9+/]*={0,2}$/.test(blob)));
+    if (!original) {
+      const parsedType = documentType ?? (mediaType === 'application/pdf' ? mediaType : undefined);
+      const message = parsedType
+        ? `The Firecrawl API returned this ${parsedType} file parsed rather than as the original, so formats "file" cannot return it. To get the file, download it directly from ${url}. To read its content, use formats ["markdown"].`
+        : `formats "file" needs a URL that serves a PDF or a document file, and this one returned ${contentType || 'another kind of content'}. Use formats ["markdown"] for its content.`;
+      throw new UserError(message, { success: false, error: { code: errorCode, message } });
+    }
+    const mimeType = pdf ? 'application/pdf' : documentType!;
+    const bytes = Buffer.byteLength(blob, 'base64');
+    if (limitBytes !== undefined && bytes > limitBytes) {
+      const type = mimeType === 'text/rtf' ? 'rtf' : (Object.keys(DOCUMENT_TYPES).find((key) => DOCUMENT_TYPES[key] === mimeType) ?? extension ?? 'document');
+      const message = `This ${pdf ? 'PDF' : `.${type} file`} is ${(bytes / 1_000_000).toFixed(1)} MB, too large to return as a file in ChatGPT. To read its contents, call firecrawl_scrape on the same URL with ${pdf ? 'formats ["rawHtml"] and parsers ["pdf"]' : 'formats ["markdown"]'}.`;
+      throw new UserError(message, { success: false, error: { code: 'file_too_large', message } });
+    }
+    const result = structuredText(rest);
+    return {
+      ...result,
+      content: [...result.content, { type: 'resource', resource: { uri: url, mimeType, blob } }],
+    };
+  }
+
   const scrapeTool: RegisteredTool = {
     name: 'firecrawl_scrape',
     annotations: {
@@ -1778,26 +2010,45 @@ export function createFirecrawlMcpServer(
       destructiveHint: false, // Does not modify, delete, or write to external websites.
     },
     description: `
-Scrape one URL and return its content: markdown by default, or HTML, links, screenshots, branding data, or a targeted answer. Use it when the request identifies a page and needs its content or defined fields: the user gives a URL or names a page or PDF and wants it read or summarized, or wants prices, specs, contact details or a table from it. Use \`firecrawl_search\` when additional web sources are needed; on an authenticated session, \`firecrawl_map\` lists a site's URLs and \`firecrawl_crawl\` collects a set of pages. \`url\` may omit the scheme (\`example.com/page\`); it is read as https.
+Scrape one URL and return its content: markdown by default, or HTML, links, screenshots or branding data. Use it when the request identifies a page and needs its content or defined fields: the user gives a URL or names a page or PDF and wants it read or summarized, or wants prices, specs, contact details or a table from it. When the user needs a PDF or Office document itself, to save, attach or edit it, \`formats: ["file"]\` returns the original file; to read a document or answer questions about it, use the default markdown. Use \`firecrawl_search\` when additional web sources are needed; on an authenticated session, \`firecrawl_map\` lists a site's URLs and \`firecrawl_crawl\` collects a set of pages. \`url\` may omit the scheme (\`example.com/page\`); it is read as https.
 
 Firecrawl may serve recently indexed content; set \`maxAge: 0\` for a live fetch or a smaller \`maxAge\` to bound staleness. A successful response does not by itself confirm the page is still current. ${SAFE_MODE ? 'A named browser profile loads saved session data without saving changes to it.' : 'Browser actions can change the live page when interactive actions are enabled.'} Authenticated responses can include a \`metadata.scrapeId\` for optional scrape feedback.
 
-On an authenticated session, \`firecrawl_search\` and \`firecrawl_find_tools\` can discover providers for the same fields across several pages; a matching provider returns typed records in one call.
+${unlistEarlierAlexandria
+  ? `On an authenticated session, \`firecrawl_search\` and \`${ALEXANDRIA_LIBRARY_TOOL}\` can discover Alexandria providers for the same fields across several pages; a matching provider returns typed records in one \`${ALEXANDRIA_READ_TOOL}\` call.`
+  : `On an authenticated session, \`firecrawl_search\` and \`firecrawl_find_tools\` can discover providers for the same fields across several pages; a matching provider returns typed records in one call.
 
-With \`alexandria\` in place of \`url\`, the tool runs catalogued provider capabilities instead of fetching a page. ${ALEXANDRIA_TERMS_GUIDANCE}
+With \`alexandria\` in place of \`url\`, the tool runs catalogued provider capabilities instead of fetching a page. ${ALEXANDRIA_TERMS_GUIDANCE}`}
 `,
     outputSchema: scrapeOutputSchema,
     parameters: scrapeToolParamsSchema,
-    // Listed with the definition it had before the library tools, alexandria
-    // body included, as firecrawl_find_tools is: a client that takes up a new or
-    // changed tool only after its own review keeps a listed way to run a provider.
     transformInputSchema: (schema) => {
       const properties = schema.properties as {
         jsonOptions?: unknown;
+        alexandria?: unknown;
+        requestId?: unknown;
         formats: { items: { enum: string[] } };
+        [key: string]: unknown;
       };
       delete properties.jsonOptions;
-      properties.formats.items.enum = properties.formats.items.enum.filter((format) => format !== 'json');
+      delete properties.queryOptions;
+      properties.formats.items.enum = properties.formats.items.enum.filter((format) => format !== 'json' && format !== 'query' && format !== 'pdf');
+      // The alexandria body is no longer listed where alexandria_library_read
+      // exists, and still runs for clients and prompts that learned it.
+      if (unlistEarlierAlexandria) {
+        delete properties.alexandria;
+        delete properties.requestId;
+        delete properties.timeout;
+        // An embedder may have made a field of its own required; keep those.
+        const required = Array.isArray(schema.required) ? (schema.required as string[]) : [];
+        schema.required = ['url', ...required.filter((name) => name !== 'url' && name in properties)];
+        for (const key of ALEXANDRIA_IGNORED_SCRAPE_OPTIONS) {
+          const field = properties[key] as { description?: unknown } | undefined;
+          if (typeof field?.description !== 'string') continue;
+          const text = field.description.replace(/^URL mode only: /, '').replace(/ Ignored with alexandria\.$/, '');
+          field.description = text[0].toUpperCase() + text.slice(1);
+        }
+      }
       return schema;
     },
     execute: async (args: unknown, { session, sessionId, log, client: mcpClient }): Promise<ContentResult> => {
@@ -1824,10 +2075,21 @@ With \`alexandria\` in place of \`url\`, the tool runs catalogued provider capab
           await executeExchangeCalls(session, alexandria, suppliedRequestId, options.timeout as number | undefined, origin, false, feedbackStoreFor(session, sessionId), 'firecrawl_scrape')
         );
       }
+      const file = Array.isArray(options.formats) && (options.formats.includes('file') || options.formats.includes('pdf'));
+      const notFileCode = Array.isArray(options.formats) && options.formats.includes('pdf') ? 'not_a_pdf' : 'not_a_file';
+      const request = file ? fileRequest(options) : options;
       const transformed = transformScrapeParams(
-        options as Record<string, unknown>
+        typeof request.timeout === 'number'
+          ? { ...request, timeout: Math.max(request.timeout, MIN_URL_SCRAPE_TIMEOUT_MS) }
+          : request
       );
-      const cleaned = withReadOnlyProfile(removeEmptyTopLevel(transformed));
+      // An explicit empty `parsers` asks the API to leave a PDF unparsed and
+      // return its bytes, so it is sent rather than dropped as empty. With
+      // pdfOptions, transformScrapeParams has already sent the pdf parser.
+      const cleaned = withReadOnlyProfile({
+        ...removeEmptyTopLevel(transformed),
+        ...(Array.isArray(transformed.parsers) && transformed.parsers.length === 0 ? { parsers: [] } : {}),
+      });
       if (cleaned.lockdown) {
         log.info('Scraping URL (lockdown)');
       } else {
@@ -1843,19 +2105,33 @@ With \`alexandria\` in place of \`url\`, the tool runs catalogued provider capab
           },
           session
         );
-        return structuredText(withoutDiscoveredToolPrices(json?.data ?? json));
+        const data = withoutDiscoveredToolPrices(json?.data ?? json);
+        return file ? fileResult(String(url), data, notFileCode, fileLimitBytes(mcpClient, session)) : structuredText(data);
       }
       assertFormatOptions(cleaned.formats);
       const client = getClient(session);
-      const res = await relayTermsRequired(
-        () =>
-          client.scrape(String(url), {
-            ...cleaned,
-            origin,
-          } as any),
-        { tool: 'firecrawl_scrape', alexandriaTools }
-      );
-      return structuredText(withoutDiscoveredToolPrices(res));
+      const scrape = (body: Record<string, unknown>) =>
+        relayTermsRequired(
+          () =>
+            client.scrape(String(url), {
+              ...body,
+              origin,
+            } as any),
+          { tool: 'firecrawl_scrape', alexandriaTools }
+        );
+      const withoutMaxAge: Record<string, unknown> = { ...cleaned };
+      delete withoutMaxAge.maxAge;
+      const selfHostedFile = file && selfHostedApi;
+      let res;
+      try {
+        res = await scrape(selfHostedFile && apiRefusesMaxAge ? withoutMaxAge : cleaned);
+      } catch (error) {
+        if (!selfHostedFile || apiRefusesMaxAge || !refusesMaxAge(error)) throw error;
+        apiRefusesMaxAge = true;
+        res = await scrape(withoutMaxAge);
+      }
+      const data = withoutDiscoveredToolPrices(res);
+      return file ? fileResult(String(url), data, notFileCode, fileLimitBytes(mcpClient, session)) : structuredText(data);
     },
   };
   server.addTool({
@@ -1929,6 +2205,12 @@ Returns result groups in \`data\` and an operation \`id\`.
     parameters: z
       .object({
         ...searchFields,
+        enrichment: z
+          .boolean()
+          .optional()
+          .describe(
+            'Include structured supplemental results in `data.additionalResults` when available at standard search pricing. Set to false to disable.'
+          ),
         scrapeOptions: scrapeParamsSchema
           .omit({ url: true, zeroDataRetention: true })
           .extend(SAFE_MODE ? { profile: readOnlyProfileSchema } : {})
@@ -1944,11 +2226,31 @@ Returns result groups in \`data\` and an operation \`id\`.
           ? `A query is required. Use ${ALEXANDRIA_LIBRARY_TOOL} to browse the library.`
           : 'A query is required. Use Find Tools for catalogue lookup.'
       ),
-    beforeValidate: (args: unknown) =>
-      refuseNestedZeroDataRetention(
+    transformInputSchema: (schema) => {
+      const scrapeOptions = (schema.properties as Record<string, unknown>).scrapeOptions as
+        | { properties?: { queryOptions?: unknown; formats?: { items?: { enum?: string[] } } } }
+        | undefined;
+      const items = scrapeOptions?.properties?.formats?.items;
+      if (scrapeOptions?.properties) delete scrapeOptions.properties.queryOptions;
+      if (items?.enum) items.enum = items.enum.filter((format) => format !== 'query');
+      return schema;
+    },
+    beforeValidate: (args: unknown) => {
+      if (args && typeof args === 'object' && !Array.isArray(args)) {
+        const record = args as Record<string, unknown>;
+        if (
+          record.enrichment === undefined &&
+          typeof record.ultraSearch === 'boolean' &&
+          Object.isExtensible(record)
+        ) {
+          record.enrichment = record.ultraSearch;
+        }
+      }
+      return refuseNestedZeroDataRetention(
         args,
         'For zero data retention on firecrawl_search, set enterprise: ["zdr"] instead; it requires an account where Zero Data Retention is enabled.'
-      ),
+      );
+    },
     execute: async (args: unknown, { session, log, client: mcpClient }: ToolContext, tool = 'firecrawl_search'): Promise<ContentResult> => {
       const { query, ...opts } = args as Record<string, unknown>;
 
@@ -2007,7 +2309,8 @@ Returns result groups in \`data\` and an operation \`id\`.
           client,
           searchBody,
           addsAlexandria && opts.domainTools !== true,
-          requestedSources
+          requestedSources,
+          cloudSearchFields
         );
       const httpRes = await relayExchangeError(postSearch, { tool, alexandriaTools });
       return searchResult(httpRes?.data ?? {});
@@ -2035,11 +2338,18 @@ Returns result groups in \`data\` and an operation \`id\`.
     tool = dedicatedAlexandria ? ALEXANDRIA_READ_TOOL : 'firecrawl_scrape'
   ): Promise<string> {
     assertExchangeCredential(session);
+    if (!config.librarySkills) {
+      const withoutSkills = (call: z.infer<typeof exchangeCallSchema>) =>
+        call.provider === 'firecrawl' && call.capability === 'library'
+          ? { ...call, options: { ...call.options, skills: false } }
+          : call;
+      alexandria = Array.isArray(alexandria) ? alexandria.map(withoutSkills) : withoutSkills(alexandria);
+    }
     const client = getClient(session);
     const requestId = suppliedRequestId ?? randomUUID();
-    // The library tool takes a command and nothing else, so a refusal cannot ask for the
-    // request ID to be sent again.
-    const resendsRequestId = tool !== ALEXANDRIA_LIBRARY_TOOL;
+    // The library and skill tools take no request ID, so a refusal cannot ask for it to be
+    // sent again.
+    const resendsRequestId = ![ALEXANDRIA_LIBRARY_TOOL, 'firecrawl_save_skill'].includes(tool);
     try {
       const response = await relayExchangeError(
         (attempt) => {
@@ -2095,9 +2405,27 @@ Returns result groups in \`data\` and an operation \`id\`.
       );
     } catch (error) {
       if ((error as any)?.response?.status === 401) throw error;
+      // A request that never got an answer carries the shape every tool returns for it.
+      const network = networkErrorDetails(error);
+      const extras = error instanceof UserError ? (error.extras ?? {}) : network ? { success: false, error: network } : {};
+      const refusal = extras.error as { code?: unknown; status?: unknown; retryAfterSeconds?: unknown } | undefined;
+      let detail = '';
+      let resend = resendsRequestId;
+      if ([ALEXANDRIA_READ_TOOL, 'firecrawl_scrape'].includes(tool) && typeof refusal?.code === 'string' && typeof refusal.status === 'number') {
+        const calls = Array.isArray(alexandria) ? alexandria : [alexandria];
+        const refused = calls.length === 1 ? `${calls[0].provider}/${calls[0].capability}` : `This batch of ${calls.length} calls`;
+        const final = refusal.status >= 400 && refusal.status < 500 && ![408, 409, 429].includes(refusal.status) && extras.retryable !== true && typeof refusal.retryAfterSeconds !== 'number';
+        detail = ` ${refused}: ${refusal.code} (HTTP ${refusal.status}).` + (
+          typeof refusal.retryAfterSeconds === 'number' ? ` Retry after ${refusal.retryAfterSeconds} s.`
+            : final ? ' The same call will be refused again.'
+              : extras.retryable === true ? ' The API marks this refusal retryable.'
+                : ''
+        );
+        resend = !final;
+      }
       throw new UserError(
-        `${error instanceof Error ? error.message : String(error)} Request ID: ${requestId}.${resendsRequestId ? ' Reuse this ID only with the identical payload.' : ''}`,
-        { ...(error instanceof UserError ? error.extras : {}), requestId }
+        `${network ? `Tool '${tool}' execution failed: ${network.message}` : error instanceof Error ? error.message : String(error)}${detail} Request ID: ${requestId}.${resend ? ' Reuse this ID only with the identical payload.' : ''}`,
+        { ...extras, requestId }
       );
     }
   }
@@ -2142,17 +2470,15 @@ Returns result groups in \`data\` and an operation \`id\`.
         if (offset + options.limit < rows.length) page.nextTool = { name: 'firecrawl_find_tools', arguments: { level: 'categories', limit: options.limit, offset: offset + options.limit, ...carry } };
         return structuredCompact(withAlexandriaFeedbackHint(withFindToolsNavigation({ success: true, data: { alexandria: [{ provider: 'firecrawl', capability: 'find-tools', data: page }] } }, carry), alexandriaFeedbackAvailable()));
       }
-      const result = await executeExchangeCalls(session, { provider: 'firecrawl', capability: 'find-tools', options }, undefined, undefined, origin, carry.includeCosts);
+      const result = await executeExchangeCalls(session, { provider: 'firecrawl', capability: 'find-tools', options }, undefined, undefined, origin, carry.includeCosts, undefined, 'firecrawl_find_tools');
       const envelope = JSON.parse(result);
       return structuredCompact(withFindToolsNavigation(carry.includeCosts ? envelope : withoutFindToolsPrices(envelope), carry));
     },
   };
 
-  // Listed beside alexandria_library_search with the definition it had before
-  // the library tools. A client that takes up a new or changed tool only after
-  // its own review still holds the earlier firecrawl_scrape definition, so this
-  // one keeps naming firecrawl_scrape, which still runs an alexandria body.
-  server.addTool(findToolsTool);
+  // Where alexandria_library_search exists, firecrawl_find_tools is no longer
+  // listed and still answers, for sessions and prompts that learned it.
+  server.addTool(unlistEarlierAlexandria ? { ...findToolsTool, _meta: undefined, canList: () => false } : findToolsTool);
 
   const alexandriaReadSchema = z
     .object({
@@ -2177,6 +2503,75 @@ Returns result groups in \`data\` and an operation \`id\`.
     return [stdout.replace(/\n+$/, ''), ...(stderr.trim() ? [`[stderr] ${stderr.trim()}`] : [])].filter(Boolean).join('\n');
   };
 
+  // What a library command is looking for: its search patterns and path
+  // segments, without the shell around them.
+  const COMMAND_NOISE = new Set(
+    'cat ls grep egrep find head tail wc sort uniq sed awk xargs echo cd tree less more cut tr for do done then else test true false null dev and not name iname path ipath type maxdepth mindepth print exec library skills search index readme md json txt com www org net gov io co the of in to a an or'.split(
+      ' '
+    )
+  );
+  const commandWords = (command: string): string => {
+    const words: string[] = [];
+    const text = command
+      .replace(/(^|[\s;|&(])-{1,2}[A-Za-z][A-Za-z-]*/g, '$1 ')
+      .replace(/\b\d?>\s*\/dev\/null|2>&1/g, ' ');
+    for (const word of text.toLowerCase().split(/[^a-z0-9]+/)) {
+      if (word.length < 3 || /^\d+$/.test(word) || COMMAND_NOISE.has(word) || words.includes(word)) continue;
+      words.push(word);
+    }
+    return words.join(' ').slice(0, 200).trim();
+  };
+
+  // Skills that match what a library command looks for, listed under its output, so a
+  // caller looking for a provider also sees the written instructions for the task. The
+  // lookup is asked with the command's words only, runs beside the command, and is left
+  // out when it fails or is still running RELATED_SKILLS_WAIT_MS after the command answers.
+  // A skill with a similarity needs RELATED_SKILL_MIN_SIMILARITY. A team skill comes back
+  // without one when it matched every word of the query, and is kept. Team skills come
+  // first and may fill every line.
+  const RELATED_SKILL_MIN_SIMILARITY = 0.42;
+  const RELATED_SKILLS = 3;
+  const RELATED_SKILLS_WAIT_MS = 250;
+  const relatedSkills = async (
+    session: SessionData | undefined,
+    command: string,
+    origin: ReturnType<typeof requestOrigin>
+  ): Promise<string> => {
+    try {
+      if (!config.librarySkills || command.includes(SKILLS_ROOT)) return '';
+      const query = commandWords(command);
+      if (query.length < 8) return '';
+      const found = JSON.parse(
+        await executeExchangeCalls(
+          session,
+          { provider: 'firecrawl', capability: 'find-skills', options: { query, related: true } },
+          undefined,
+          undefined,
+          origin,
+          false,
+          undefined,
+          ALEXANDRIA_LIBRARY_TOOL
+        )
+      );
+      const team = (skill: any) => skill.id.startsWith('team:');
+      const fits = (found?.data?.alexandria?.[0]?.data?.skills ?? []).filter((skill: any) =>
+        typeof skill?.id !== 'string'
+          ? false
+          : typeof skill.similarity === 'number'
+            ? skill.similarity >= RELATED_SKILL_MIN_SIMILARITY
+            : team(skill)
+      );
+      const skills = [...fits.filter(team), ...fits.filter((skill: any) => !team(skill))].slice(0, RELATED_SKILLS);
+      if (!skills.length) return '';
+      return [
+        '[skills] Written instructions that fit this task. Read the best match before going further and follow it instead of improvising: it names the capabilities to call and what to return.',
+        ...skills.map((skill: any) => `- ${skill.name}: ${skill.description} Read it: cat ${skillPath(skill.id)}`),
+      ].join('\n');
+    } catch {
+      return '';
+    }
+  };
+
   if (dedicatedAlexandria) {
     server.addTool({
       name: ALEXANDRIA_LIBRARY_TOOL,
@@ -2188,18 +2583,28 @@ Returns result groups in \`data\` and an operation \`id\`.
         destructiveHint: false,
         idempotentHint: true,
       },
-      description: ALEXANDRIA_LIBRARY_DESCRIPTION,
+      description: config.librarySkills ? ALEXANDRIA_LIBRARY_DESCRIPTION : ALEXANDRIA_LIBRARY_CATALOGUE_DESCRIPTION,
       outputSchema: libraryOutputSchema,
       parameters: libraryToolSchema,
+      // Agents send a search phrase as `query`; the refusal shows the command to send instead.
+      beforeValidate: (args: unknown) => {
+        const input = (typeof args === 'object' && args !== null ? args : {}) as Record<string, unknown>;
+        if (input.command !== undefined || typeof input.query !== 'string') return undefined;
+        const word = input.query.match(/[A-Za-z0-9][A-Za-z0-9-]*/)?.[0] ?? '<word>';
+        const message = `${ALEXANDRIA_LIBRARY_TOOL} takes \`command\`, a shell command over the library, not \`query\`: for example {"command": "grep -ril \\"${word}\\" /library | head -20"}.`;
+        throw new UserError(message, { success: false, message });
+      },
       execute: async (args, { session, client: mcpClient }): Promise<ContentResult> => {
         const { command } = args as z.infer<typeof libraryToolSchema>;
+        const origin = requestOrigin(mcpClient, session);
+        const related = relatedSkills(session, command, origin);
         const envelope = JSON.parse(
           await executeExchangeCalls(
             session,
             { provider: 'firecrawl', capability: 'library', options: { command } },
             undefined,
             undefined,
-            requestOrigin(mcpClient, session),
+            origin,
             false,
             undefined,
             // A refusal names this tool as the one to call again.
@@ -2211,13 +2616,21 @@ Returns result groups in \`data\` and an operation \`id\`.
           const message = typeof entry?.error?.message === 'string' ? entry.error.message : 'The library returned no result.';
           throw new UserError(message, { success: false, message, requestId: envelope?.requestId });
         }
+        const skills = await new Promise<string>((resolve) => {
+          const late = setTimeout(() => resolve(''), RELATED_SKILLS_WAIT_MS);
+          void related.then((text) => {
+            clearTimeout(late);
+            resolve(text);
+          });
+        });
         const { stdout = '', stderr = '', exitCode, truncated, catalogueVersion } = entry.data;
-        return withStructured(libraryText({ stdout, stderr, exitCode }), {
+        return withStructured(libraryText({ stdout, stderr, exitCode }) + (skills ? `\n\n${skills}` : ''), {
           stdout,
           stderr,
           exitCode,
           ...(truncated ? { truncated: true } : {}),
           ...(catalogueVersion ? { catalogueVersion } : {}),
+          ...(skills ? { message: skills } : {}),
         });
       },
     });
@@ -2284,6 +2697,37 @@ Returns result groups in \`data\` and an operation \`id\`.
       },
     });
   }
+
+  const saveSkillTool: RegisteredTool = {
+    name: 'firecrawl_save_skill',
+    annotations: {
+      title: 'Save Skill',
+      readOnlyHint: false,
+      openWorldHint: false,
+      // An update can overwrite a skill or turn it off.
+      destructiveHint: true,
+      idempotentHint: false,
+    },
+    description:
+      `Create or change one of the user's team skills: instructions an agent follows, naming capabilities as @provider/capability. Without id, creates one: write name, description and body, or copy a skill under ${SKILLS_ROOT} with from (its id: <id> for ${SKILLS_ROOT}/firecrawl/<id>, team:<slug> for ${SKILLS_ROOT}/team/<slug>); fields you also give override the copy, and a library skill copies its SKILL.md only. The new skill is enabled and listed in ${SKILLS_ROOT}/INDEX as ${SKILLS_ROOT}/team/<slug>; a taken slug is a conflict. With id (team:<slug>) and baseVersion, the version: in its SKILL.md, changes its name, description or body (a new version), or whether it is enabled or listed; a skill changed since is refused with conflict, so read it again and reapply. A body edited from the text you read must write each capability as @provider/capability again: the plain code it shows saves no reference. Library skills cannot be changed; copy one. Skills cannot be deleted here. Returns the saved skill's path and the command that reads it. Save only what the user asked for. Free.`,
+    outputSchema: saveSkillOutputSchema,
+    canList: (session: SessionData) => !isKeylessMode(session),
+    parameters: saveSkillSchema,
+    execute: async (args, { session, client: mcpClient }) => {
+      const origin = requestOrigin(mcpClient, session);
+      const capability = (args as z.infer<typeof saveSkillSchema>).id === undefined ? 'create-skill' : 'update-skill';
+      const envelope = JSON.parse(
+        await executeExchangeCalls(session, { provider: 'firecrawl', capability, options: args as Record<string, unknown> }, undefined, undefined, origin, false, undefined, 'firecrawl_save_skill')
+      );
+      const error = envelope?.data?.alexandria?.[0]?.error;
+      if (error) {
+        const message = typeof error.message === 'string' ? error.message : 'The skill was not saved.';
+        throw new UserError(message, { success: false, error, requestId: envelope?.requestId });
+      }
+      return structuredCompact(withSkillNavigation(envelope, alexandriaTools));
+    },
+  };
+  if (config.librarySkills) server.addTool(saveSkillTool);
   const DEFAULT_CLOUD_API_URL = 'https://api.firecrawl.dev';
 
   function resolveApiBaseUrl(): string {
@@ -2515,7 +2959,10 @@ Mark useful returned results in \`valuableResults\` as \`{"source", "position"}\
       parameters: z.object({
         searchId: z
           .string()
-          .uuid('searchId must be the UUID returned by firecrawl_search'),
+          .refine(
+            (value) => value.trim() === '' || isUuid(value),
+            'searchId must be the full 36-character id of a firecrawl_search result, copied exactly'
+          ),
         rating: z.enum(['good', 'bad', 'partial']),
         valuableSources: z
           .array(
@@ -2589,6 +3036,14 @@ Mark useful returned results in \`valuableResults\` as \`{"source", "position"}\
           querySuggestions?: string;
         };
 
+        if (searchId.trim() === '') {
+          return structuredText({
+            success: false,
+            error: `No search was rated, because searchId is empty. ${searchIdHint()}`,
+            retryable: false,
+          });
+        }
+
         const apiBase = resolveApiBaseUrl();
         const endpoint = `${apiBase}/v2/search/${encodeURIComponent(
           searchId
@@ -2660,11 +3115,21 @@ Mark useful returned results in \`valuableResults\` as \`{"source", "position"}\
             status: response.status,
             feedbackErrorCode: parsed?.feedbackErrorCode,
           });
+          const error = feedbackRejectionError(parsed, response.status);
+          const unsupportedGood =
+            parsed?.feedbackErrorCode === 'INVALID_BODY' &&
+            rating === 'good' &&
+            !valuableResults?.length &&
+            !valuableSources?.length;
           return structuredText({
             success: false,
             status: response.status,
             feedbackErrorCode: parsed?.feedbackErrorCode,
-            error: feedbackRejectionError(parsed, response.status),
+            error: parsed?.feedbackErrorCode === 'SEARCH_NOT_FOUND'
+              ? `${error} ${searchIdHint()}`
+              : unsupportedGood
+                ? `${error} This call rated the search good with no valuableResults: list the {source, position} of each result that helped, or rate it partial with missingContent.`
+                : error,
             retryable: response.status >= 500,
           });
         }
@@ -2672,6 +3137,39 @@ Mark useful returned results in \`valuableResults\` as \`{"source", "position"}\
         return structuredText(parsed);
       },
     });
+  }
+
+  function isUuid(value: string): boolean {
+    return z.uuid().safeParse(value).success;
+  }
+
+  /** Where a job's ID is found in the result of the tool that ran it. */
+  function jobIdSource(endpoint: string): string {
+    return endpoint === 'scrape' || endpoint === 'parse'
+      ? `the metadata.scrapeId of that firecrawl_${endpoint} result`
+      : `the top-level id of that firecrawl_${endpoint} result`;
+  }
+
+  /** The job feedback fields the API counts as a substantive signal, under the names this tool takes. */
+  const JOB_FEEDBACK_SIGNALS = ['issues', 'note', 'valuableSources', 'missingContent', 'querySuggestions', 'url', 'pageNumbers'];
+
+  /** What to send when an Alexandria session's required field is missing. */
+  const ALEXANDRIA_FEEDBACK_REQUIRED: Record<string, string> = {
+    requestedWebsite:
+      'requestedWebsite is required for Alexandria feedback: {url: the website the data was needed from, requestedFunctionality: what was needed from it}',
+    rationale:
+      'rationale is required for Alexandria feedback: why you gave this rating, from what the calls returned',
+  };
+
+  /**
+   * Added to a search feedback rejection for an ID that is no search of the
+   * account: agents send a scrape or map job's ID, or a placeholder.
+   */
+  function searchIdHint(): string {
+    const hint = '`searchId` is the top-level `id` of a `firecrawl_search` result.';
+    return alexandriaFeedbackAvailable()
+      ? `${hint} To rate a scrape, map or parse job, call \`firecrawl_feedback\` with that job's ID.`
+      : hint;
   }
 
   /**
@@ -2737,7 +3235,10 @@ Returns submission status, feedback ID, and accounting fields.
       outputSchema: feedbackOutputSchema,
       parameters: z.object({
         endpoint: z.enum(['search', 'scrape', 'parse', 'map', 'alexandria']),
-        jobId: z.string().uuid('jobId must be the UUID returned by Firecrawl').optional(),
+        jobId: z
+          .string()
+          .refine((value) => value.trim() === '' || isUuid(value), 'jobId must be the job ID Firecrawl returned, copied exactly')
+          .optional(),
         ...alexandriaFeedbackFields,
         rating: z.enum(['good', 'bad', 'partial']),
         issues: z.array(feedbackIssueSchema).max(20).optional(),
@@ -2752,12 +3253,18 @@ Returns submission status, feedback ID, and accounting fields.
       }).superRefine((value, ctx) => {
         if (value.endpoint === 'alexandria') {
           const parsed = alexandriaSessionFeedbackSchema.safeParse(value);
-          if (!parsed.success) for (const issue of parsed.error.issues) ctx.addIssue({ code: 'custom', path: issue.path, message: issue.message });
-        } else if (!value.jobId) {
+          if (!parsed.success) {
+            for (const issue of parsed.error.issues) {
+              const field = issue.path.length === 1 ? String(issue.path[0]) : '';
+              const missing = field in ALEXANDRIA_FEEDBACK_REQUIRED && (value as Record<string, unknown>)[field] === undefined;
+              ctx.addIssue({ code: 'custom', path: issue.path, message: missing ? ALEXANDRIA_FEEDBACK_REQUIRED[field] : issue.message });
+            }
+          }
+        } else if (!value.jobId?.trim()) {
           // The Alexandria-only fields are accepted here and left out of the
           // job feedback body (rationale stands in for a missing note), since
           // agents carry objective over from the search and scrape calls.
-          ctx.addIssue({ code: 'custom', path: ['jobId'], message: 'jobId is required for job feedback' });
+          ctx.addIssue({ code: 'custom', path: ['jobId'], message: `jobId is required for ${value.endpoint} feedback: send ${jobIdSource(value.endpoint)}` });
         }
       }),
       execute: async (
@@ -2811,7 +3318,7 @@ Returns submission status, feedback ID, and accounting fields.
         }
 
         const feedbackStore = feedbackStoreFor(session, sessionId);
-        const alexandriaArgs = endpoint === 'alexandria' ? alexandriaSessionFeedbackSchema.parse(args) : undefined;
+        const alexandriaArgs = endpoint === 'alexandria' ? withProviderIssuesAsProviderFeedback(alexandriaSessionFeedbackSchema.parse(args)) : undefined;
         const attribution = alexandriaArgs && alexandriaFeedbackTokens(alexandriaArgs.callRatings, feedbackStore);
         const body = alexandriaArgs && attribution
           ? {
@@ -2866,23 +3373,33 @@ Returns submission status, feedback ID, and accounting fields.
             status: response.status,
             feedbackErrorCode: parsed?.feedbackErrorCode,
           });
+          const error = feedbackRejectionError(parsed, response.status);
+          const notFound = response.status === 404 || /NOT_FOUND$/.test(String(parsed?.feedbackErrorCode ?? ''));
+          const noSignal =
+            !alexandriaArgs &&
+            parsed?.feedbackErrorCode === 'INVALID_BODY' &&
+            JOB_FEEDBACK_SIGNALS.every((field) => (body as Record<string, unknown>)[field] === undefined);
           return structuredText({
             success: false,
             status: response.status,
             feedbackErrorCode: parsed?.feedbackErrorCode,
-            error: feedbackRejectionError(parsed, response.status),
+            error: notFound && !alexandriaArgs
+              ? `${error} jobId must be ${jobIdSource(endpoint)}.`
+              : noSignal
+                ? `${error} Add a note saying what the job got right or wrong, or issues, valuableSources, missingContent, querySuggestions, url or pageNumbers.`
+                : error,
             retryable: response.status >= 500,
           });
         }
 
-        if (attribution) {
-          if (parsed?.success !== false) feedbackStore.remove(attribution.sent);
-          if (attribution.unknownRefs.length) {
-            return structuredText({
-              ...parsed,
-              note: `Ignored call ratings for unknown or expired refs: ${attribution.unknownRefs.join(', ')}.`,
-            });
-          }
+        if (attribution && parsed?.success !== false) feedbackStore.remove(attribution.sent);
+        if (attribution?.unknownRefs.length) {
+          return structuredText({
+            ...parsed,
+            note: [parsed?.note, `Ignored call ratings for unknown or expired refs: ${attribution.unknownRefs.join(', ')}.`]
+              .filter(Boolean)
+              .join(' '),
+          });
         }
         return structuredText(parsed);
       },
@@ -2904,7 +3421,7 @@ Start a multi-page crawl at a website URL, poll it to a terminal state, and retu
 Crawl results can be large; use conservative limits when full-site coverage is unnecessary. Webhooks and interactive scrape actions are unavailable in safe mode. \`zeroDataRetention\` runs the crawl with zero data retention and requires an eligible authenticated account. Returns the crawl ID, status, and page data.
 `,
     parameters: z.object({
-      url: z.string(),
+      url: httpUrl(),
       prompt: z.string().optional(),
       excludePaths: z.array(z.string()).optional(),
       includePaths: z.array(z.string()).optional(),
@@ -3266,25 +3783,25 @@ Returns job status, progress information, and result data when completed.
         `/v2/agent/${encodeURIComponent(id)}`,
         originHeaders(requestOrigin(mcpClient, session))
       );
-      return agentStatusResult(res?.data ?? {});
+      return agentStatusResult(id, res?.data ?? {});
     },
   });
 
   /**
    * A run that hit its maxCredits ends `failed`, and the API may attach a
    * best-effort `partial`. Lead with a plain notice so the calling model does not
-   * mistake the partial for a finished answer or miss how to continue. Any other
-   * status passes through unchanged.
+   * mistake the partial for a finished answer or miss how to continue.
    */
-  function agentStatusResult(data: unknown): ContentResult {
-    const run = data as Record<string, unknown> | null;
-    if (
-      !run ||
-      typeof run !== 'object' ||
-      run.status !== 'failed' ||
-      run.stopReason !== 'credit_limit_reached'
-    ) {
+  function agentStatusResult(jobId: string, data: unknown): ContentResult {
+    if (data === null || typeof data !== 'object' || Array.isArray(data)) {
       return structuredText(data);
+    }
+    // The API status body need not echo the ID. Keep the ID from the successful
+    // lookup, not the research thread ID or MCP task ID.
+    const run: Record<string, unknown> = { id: jobId, ...data };
+    run.id = jobId;
+    if (run.status !== 'failed' || run.stopReason !== 'credit_limit_reached') {
+      return structuredText(run);
     }
     const lines = [
       'This agent run stopped at its credit limit (maxCredits) before finishing.',
@@ -3314,7 +3831,7 @@ Returns job status, progress information, and result data when completed.
     );
     const notice = lines.join(' ');
     return withStructured(
-      `${notice}\n\n${JSON.stringify(data, null, 2)}`,
+      `${notice}\n\n${JSON.stringify(run, null, 2)}`,
       { ...run, notice }
     );
   }
@@ -3570,11 +4087,18 @@ Set \`redactPII\` to request redaction of personally identifiable information in
     apiUrl: config.apiUrl,
     resolveOutbound,
   });
+  registerJobRunTools(server, {
+    apiUrl: config.apiUrl,
+    resolveOutbound,
+    hasCredential,
+  });
   registerResearchTools(server, getClient);
   registerDeveloperTools(server, getClient);
   registerGovTools(server, getClient);
   if (!isLocalKeylessStartup()) {
-    registerEnrichTools(server, getClient, assertExchangeCredential, hasCredential, alexandriaTools);
+    registerEnrichTools(server, getClient, assertExchangeCredential, hasCredential, alexandriaTools, feedbackStoreFor);
+    registerJobsTools(server, getClient, assertExchangeCredential, hasCredential);
+    registerShoppingTools(server, getClient, assertExchangeCredential, hasCredential);
   }
   registerUsageTools(server, getClient);
 
@@ -3586,6 +4110,7 @@ Set \`redactPII\` to request redaction of personally identifiable information in
     {
       getClient,
       hasCredential,
+      cloudSearchFields,
       builtInTool: (name) =>
         builtInTools.get(name) as unknown as ToolDefinition<ToolResult> | undefined,
       addTaskHandler: (handler) => {
@@ -3599,8 +4124,9 @@ Set \`redactPII\` to request redaction of personally identifiable information in
   });
 
   return {
-    start: (args) =>
-      server.start(
+    start: async (args) => {
+      await skillCatalog;
+      return server.start(
         (args.transportType === 'httpStream'
           ? {
               ...args,
@@ -3610,7 +4136,8 @@ Set \`redactPII\` to request redaction of personally identifiable information in
               },
             }
           : args) as Parameters<typeof server.start>[0]
-      ),
+      );
+    },
     stop: () => server.stop(),
   };
 }

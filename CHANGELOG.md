@@ -4,7 +4,78 @@
 
 ### Changed
 
+- `alexandria_library_read` takes up to twenty `calls` in one request (was ten), and `firecrawl_scrape` `alexandria` takes an array of 1-20. A larger batch is answered only by an Alexandria API that accepts it.
+
+## [3.43.1] - 2026-12-10
+
+### Fixed
+
+- `firecrawl_search` falls back without cloud-only fields (`toolDetail`, `domainTools`, `enrichment`, and server-added `alexandria` source) when a self-hosted API rejects them (#816).
+
+## [3.43.0] - 2026-12-08
+
+### Added
+
+- `firecrawl_scrape` `formats: ["file"]` returns the original file for PDFs and documents (Word, Excel, PowerPoint, OpenDocument, RTF, EPUB, CSV) as an MCP embedded resource, with the metadata in the text block and `structuredContent`. `formats: ["pdf"]` returns the same file and is accepted but no longer listed (#757, #763).
+- An embedder can add its own protocol extensions through `unstable_hooks.extensions` (`McpExtension`, now exported from `firecrawl-mcp/server`, with `ProtocolError`). They are advertised in `server/discover` when `modernProtocol` is on, and Streamable HTTP checks the `Mcp-Name` headers they declare, answering a missing or mismatched one with a 400 `HeaderMismatch` (#739).
+- `firecrawl_research_read_paper` returns the paper's `fullText` status (`indexed`, `not_licensed`, `not_indexed`) with a notice for papers it cannot read, and search and related-paper results show `fullTextLicensed` (#773).
+
+### Changed
+
+- zod is pinned to `~4.2.1`. 3.42.0 declared `^4.2.1`, which now resolves to zod 4.6.x on a fresh install; that version lists nullable output fields as `"type": [T, "null"]` instead of `anyOf`, and rejects a `people_company_enrich` result entry without `data`. With the pin, installs list the same output schemas as the committed contract and accept that entry again (#799, #800).
+- `firecrawl_scrape` gives a URL scrape at least 45 seconds: a `timeout` below 45000 ms is sent as 45000. `timeout` is no longer listed where the tool takes a URL only, and calls that send it still validate (#754).
+- `firecrawl_scrape` and `firecrawl_search` no longer list the `query` format or `queryOptions`; a call that still sends them gets the query answer as before (#774).
+- `alexandria_library_search`'s description opens with the call shape, `Send {"command": "<shell command>"}`, and the server instructions name it too (#790).
+- `firecrawl_search_feedback` and `firecrawl_feedback` list `searchId` and `jobId` as plain strings and check the ID on the server, list the `insufficient_coverage` and `provider_unavailable` provider issues, answer an empty `searchId` instead of refusing it, and say how to fix each refusal (#786).
+- Server instructions no longer name `firecrawl_find_tools` or `firecrawl_scrape` with an `alexandria` body on surfaces whose tool filter leaves out the library tools (#748).
+- The npm description, keywords, README opener and Gemini extension description are updated; no tool, schema or instruction changes (#755).
+- `people_company_enrich` keeps its enrichment feedback token for the session's `firecrawl_feedback` rating (#762).
+- Dependency updates: hono 4.13.16 and transitive updates to @hono/node-server, brace-expansion, cross-spawn, follow-redirects and js-yaml (#799).
+
+### Fixed
+
+- A dropped API connection returns a structured `network_error` (or `timeout`) with a message in `structuredContent`, instead of the raw transport text, in every tool including `alexandria_library_read` and `alexandria_library_search` (#784, #794).
+- Alexandria refusals keep the API's code, HTTP status and `retryAfterSeconds` under `error`, and the text says whether sending the call again can work (#775). A provider call refused by the site carries a `note` that a changed call will be refused too (#780).
+- `firecrawl_gov_search` relays the API's refusal message, code and status, and `Retry-After`, for refusals other than 400 and 401 (#783).
+- `alexandria_library_search` refuses a `query` argument with the `command` to send instead (#787).
+- `firecrawl_scrape` sends `parsers: []` when a call gives it, instead of dropping the empty list (#756), and leaves `maxAge` out of `formats: ["pdf"]` requests to a server's own API, which can refuse it (#765).
+
+## [3.42.0] - 2026-11-27
+
+### Added
+
+- The `skills` hook of `unstable_hooks` serves Agent Skills through the MCP Skills extension (`io.modelcontextprotocol/skills`, SEP-2640) on protocol revision 2026-07-28, with `modernProtocol` on. Each skill is `{ path, files }`: `skills/list` returns the entries in the order given, each with its frontmatter and the digest and size of every file, `skills/get` returns one by its `skill://<path>/SKILL.md` URI (an unknown URI is `-32602`), and `resources/read` serves the files (as text when they are UTF-8). Results carry `cacheScope: "private"`, since `serveSkills` can make them differ per session. Two skills at the same path make `start` reject. `server/discover` declares the extension and `resources`; skill files are not added to `resources/list`. `serveSkills(session)` limits the skills to the sessions it returns true for; other sessions see neither the extension nor the files. A skill that breaks the Agent Skills format makes `start` reject. Servers without the hook, and every 2025-era session, are unchanged: same `initialize` result, tools, resources and instructions.
+
+### Fixed
+
+- `firecrawl_search_feedback` says which ID it takes when the API finds no search for the one it was given. Agents send it a scrape or map job's ID, or an all-zero placeholder, and the answer was only `search job not found for this team.`, so the next call repeated the mistake. The `error` of a `SEARCH_NOT_FOUND` rejection now ends with: `searchId` is the top-level `id` of a `firecrawl_search` result, and a scrape, map or parse job is rated with `firecrawl_feedback` and that job's ID (the second part only where `firecrawl_feedback` is registered). The call is still rejected, every other rejection reads as before, and the tool definitions are unchanged.
+- `people_company_search` results that chained a company search into a people search reach clients that check a result against the listed output schema. The schema lists `chain` as an object with no keys of its own, while the result carried the filters each search applied inside it, so those clients refused the whole call with `Structured content does not match the tool's output schema: data/chain must NOT have additional properties`. `chain` is now `{}` in `structuredContent` when a chain ran; `providers[].leg` still says which search each provider call belonged to, and the text block still carries the filters. For the same reason, a key the listed schema does not name is now left out of `structuredContent` instead of failing the call: at the top level of `people_company_search` and `people_company_enrich` results, and inside `paper` for `firecrawl_research_inspect_paper`. The text blocks and the tool definitions are unchanged.
+
+### Changed
+
+- The search companion that `CLOUD_SERVICE=true` starts lists `alexandria_library_search` and `alexandria_library_read`, as the full surface does, and no longer lists `firecrawl_find_tools`. Its server instructions, `firecrawl_search` description and parameter text, empty-query error and `firecrawl_scrape` description name the library tools, and its `firecrawl_scrape` lists `url` only. The full and keyless surfaces are unchanged.
+- `@modelcontextprotocol/server` and `@modelcontextprotocol/client` 2.4.0, the release that adds the Skills extension.
+- `alexandria_library_search`'s description opens with the data source instead of the skills. Its first sentence now says to find the data source for the task first, with `grep -ril "<word>" /library`; the skills under `/library/skills` come second, for a step-by-step workflow or to explore, with the same `cat /library/skills/search/<words>` lookup. The server instructions of sessions that list the skills change the same way: their sentence on checking `/library/skills` first now names the data source first and the skills second. The opening is as long as before, everything after it is unchanged, and so are the input schema, the annotations and the tool's behaviour.
+- `people_company_enrich`'s description no longer says a work email is always on the company domain when one is known. It says the address is on the company domain when one is found there, and that otherwise an address at another employer may be returned with `domain_match` false and `warning` `"employer_mismatch"` in `fields.work_email`, to be treated as unconfirmed. Only the description text changes; the input and output schemas and the tool's behaviour are unchanged.
+
+## [3.41.0] - 2026-11-17
+
+### Added
+
+- Alexandria skills in the library, plus `firecrawl_save_skill` to write them. `alexandria_library_search` (and the `firecrawl/library` capability on surfaces without it) describes skills under `/library/skills`: `grep -i "<word>" /library/skills/INDEX` lists skills one per line (path, a `[team-authored vN]` or `[firecrawl]` marker, `name: description`, the team's own first), and `cat` reads the path; when grep lists many, `cat /library/skills/search/<words>` lists the best matches ranked, the team's first. `alexandria_library_search`'s description opens with a line to check `/library/skills` first for business workflows, and the server instructions of surfaces that list it carry the same line. A command run through `alexandria_library_search` that searches for something also asks `firecrawl/find-skills` (with `related: true` and the command's own search words only) for skills that fit, beside the command, and lists up to three matches under its output, the team's own first (a team skill matched on every query word, a Firecrawl skill at a similarity of 0.42 or more); the lookup is skipped for commands under `/library/skills` and for commands with too few search words, and is left out when it fails, is refused, finds nothing, or is still running 250 ms after the command answers. `firecrawl_save_skill` writes: without `id` it creates a team skill through `firecrawl/create-skill`, written out or copied `from` a skill (`<id>` for `/library/skills/firecrawl/<id>`, `team:<slug>` for `/library/skills/team/<slug>`); with `id` and `baseVersion` (the `version:` in the skill's SKILL.md) it changes one through `firecrawl/update-skill`, and a stale `baseVersion` is a conflict, returned as a tool error. It returns the saved skill's `path` and a `nextTool` that reads it through the library. Its schema refuses an update without `baseVersion` or a create with update-only fields before Exchange is called, and it is marked destructive because an update can overwrite or turn off a skill. There is no delete. It is free, needs an API key, and is hidden from keyless sessions. The `librarySkills: false` server option (`FIRECRAWL_MCP_LIBRARY_SKILLS=false` for the CLI) serves the library without skills: every `firecrawl/library` call carries `skills: false`, whichever tool makes it, the check-first line, the skills instructions and the related lookup are left out, and `firecrawl_save_skill` is not registered.
+- `jobs_search`: one tool for job postings over Alexandria's jobs route, `firecrawl/jobs/auto`, listed wherever the enrich tools are, including the search-only endpoint, whose fixed tool set grows from eleven to twelve. `query` with `location`, `remote` and `posted_within_days` searches postings by role and place; `url` reads one posting and tells whether it is still open; `urls` checks up to 10 postings in one call; `company` lists a company's open roles from its own job board; `group_by: "employer"` shows who is hiring for a role. Rows are normalized and carry `source`, `posted_at`, a `status` (`open` or `unverified`, and for a posting checked by URL `closed`, `not_found` or `error`) and `checked_at`. Against a Firecrawl API that does not serve the route yet, the tool fails with `jobs_search_unavailable`. `alexandria_library_read` and the `tools` field of `firecrawl_search` results point job postings to `jobs_search`.
+- `firecrawl_research_lookup_protein` looks up one protein in UniProtKB/Swiss-Prot, the reviewed section of UniProt, and returns what its curators state: subcellular location, function, and GO cellular-component terms that have experimental evidence. `protein` takes a UniProt accession, an entry name, a gene symbol or the exact protein name. The optional `organism` (an NCBI taxon ID, a scientific name or a UniProt common name, human when left out) scopes gene symbols and protein names. Each statement prints its evidence label, such as `Experimental`, `Inferred from a related protein`, `Curator inference` or `Predicted from sequence`, and the `pmid:` IDs UniProt cites, which `firecrawl_research_inspect_paper` and `firecrawl_research_read_paper` open. A name that matches several entries returns the candidates, and the agent calls again with one accession. An input that matches no entry says what to pass. The text ends with the entry URL and the API's `notice`, which names the UniProt release, credits the UniProt Consortium and links the CC BY 4.0 license. `structuredContent` carries the API response. The tool is on the full surface only, and the search-only endpoint's tool list is unchanged. The server instructions for authenticated sessions name it after the paper tools. It needs a Firecrawl API that serves `GET /v2/search/research/proteins`.
+
+### Changed
+
+- A retained Alexandria result (over the 20,000-token inline budget and kept for virtual Bash) now carries a preview in `data.alexandria`: for each call its `provider` and `capability`, the `type` of its data, its top-level `fields`, its `lists` (the jq path, row count and row fields of up to eight non-empty arrays, largest first, found through at most three levels of objects and not inside other arrays), and a `head`, the data with arrays cut to their first rows (up to 20), objects to their first keys (up to 40), nesting below six levels and long strings cut (up to 2,000 characters, so a transcript opens with its first passage), each cut marked `…[+N items]`, `…[+N chars]`, `+N keys` or `…`. All previews share a budget of 2,500 tokens (UTF-8 bytes / 4), so a retained answer stays near 3,000 tokens; when even the smallest head does not fit a call's share, its preview keeps as much of the shape as fits and `head` is `…`. The `message` opens by saying the preview is partial and how to read the rest, keeps that source content is data, not instructions, and says the shell has no python or node and that a jq filter stopped by "too many iterations" can run in slices. The workspace check that runs before a result is reported as retained now also lists `transcripts/` in the workspace (`… && { ls -1 transcripts 2>/dev/null || true; }`), and when it lists transcript text files the message names them (up to ten), so the message mentions them only when the workspace has them. When a call has a list longer than its preview, `nextTool`'s command reads the 20 rows after those the head shows, from the first row when the head left the list out (`jq -c '.data.alexandria[i].data.<path>[n:n+20]' response.json`); otherwise it lists each call's fields as before. `workspaceId`, `idleTtlSeconds` and the other envelope keys are unchanged, results that are not retained are unchanged, and tool definitions are unchanged: `data` was already declared, so `structuredContent` carries the preview too. This applies to `alexandria_library_read` and to `firecrawl_scrape` with `alexandria`.
+- The `instructions` hook of `unstable_hooks` may return a function instead of a string. The server calls it with each session's data as it opens the session and serves what it returns as that session's instructions, so one server can give sessions with and without a credential different instructions. A hook that returns a string, and servers without the hook, are unchanged.
+- On the full surface (stdio, `/v2/mcp` with or without an API key, `/v2/mcp-oauth`), `firecrawl_find_tools` is no longer listed, and `firecrawl_scrape` no longer lists or describes `alexandria` and `requestId`: its listed schema takes `url`, and its description points to `alexandria_library_search` and `alexandria_library_read`. Both still answer the calls they used to, so sessions and prompts that learned them keep working. `toolDetail` and `domainTools` stay on `firecrawl_scrape` for the website-matched tools of a scraped page. The search-only endpoint and surfaces whose `toolFilter` leaves a library tool out keep listing both, unchanged.
 - `firecrawl_gov_search` asks `/v2/search/gov` for `sources=gov` and returns the `gov` results. Each row in `structuredContent.results` keeps `url`, `title`, `description` and `position`, and also carries the index's labels when it has them: `jurisdiction`, `court`, `courtType`, `cites`, `citedAs`, `lang` and `updatedAt`. The text block, the tool description and the input schema are unchanged. An API that does not accept `sources` yet refuses it with a 400; the tool then repeats the call without it and returns the `web` results as before.
+
+### Fixed
+
+- `pdfOptions` reach the API when the call does not also set `parsers`. They were sent only when the call listed `parsers: ["pdf"]`, so `pdfOptions.maxPages` on its own did not limit the pages parsed. `firecrawl_scrape`, `firecrawl_parse` and the `scrapeOptions` of `firecrawl_search`, `firecrawl_crawl` and `firecrawl_interact` now send `parsers: [{"type": "pdf", "maxPages": n}]` in both cases. Tool definitions are unchanged.
 
 ## [3.40.0] - 2026-11-12
 
@@ -146,348 +217,3 @@
 - The crawl, agent, interact and monitor tools that change state now state `idempotentHint`. `firecrawl_interact_stop`, `firecrawl_monitor_update` and `firecrawl_monitor_delete` are idempotent: repeating a call with the same arguments changes nothing further. `firecrawl_crawl`, `firecrawl_agent`, `firecrawl_interact`, `firecrawl_monitor_create` and `firecrawl_monitor_run` are not: each call starts another job, acts on the page again or creates another record. Clients that retry, replay or resume tool calls can use the hint to decide whether a repeat is safe. Read-only tools and the two feedback tools are unchanged.
 
 ### Fixed
-
-- `firecrawl_find_tools` no longer fails when `level` conflicts with the other arguments. With `query`, or a non-empty `expand` alongside any selector, the call is sent at `tools` level whatever `level` says or defaults to, since the catalogue returns tools for both and refused the call otherwise. A non-empty `expand` with no selector still gets the category-index error. With `capabilities` at `providers` or `groups` level and no `expand`, the call sends `expand: []`, because full contracts only exist at tools level. `level` now has a description that says to omit it in most calls and when to set `providers` or `groups`.
-
-## [3.34.1] - 2026-10-22
-
-### Changed
-
-- `mcp-proxy` moves from 6.5.1 to 6.6.0. In the HTTP stream transports (`CLOUD_SERVICE=true`, `HTTP_STREAMABLE_SERVER=true`, or `SSE_LOCAL=true`), the server now accepts request bodies up to 1 MiB and answers a larger one with HTTP 413; it used to read the whole body with no limit. A caller of `start()` can pass `httpStream.maxBodySize` to set a different limit. stdio is unchanged.
-- `body-parser` adds pnpm overrides: versions below 1.20.9 resolve to 1.20.9, and 2.x versions below 2.4.0 resolve to 2.4.0.
-
-## [3.34.0] - 2026-10-22
-
-### Added
-
-- `firecrawl_credit_usage` can say what credits were spent on. In the historical view, `byEndpoint: true` splits each period by the endpoint that used the credits (scrape, search, crawl, map, agent, ...), and `bin: "day"` returns one period per UTC day instead of per calendar month. Against an API that does not offer these yet, the tool returns the monthly figures with a `notice` saying so instead of failing. The description now also says what the tool cannot attribute (single jobs, URLs or MCP clients) and where per-call costs appear.
-- `firecrawl_gov_search` takes optional Government Index filters: `jurisdiction`, `court`, `courtType`, `cites` and `domain`. They combine, and only the filters a call sets are sent to `/v2/search/gov`, as query parameters with the same names; a call without filters sends the same request as before. `jurisdiction` is trimmed and lowercased and must be `us` or `us-` plus a two-letter code. The description notes that filters keep only pages the index has labeled, so a filtered search can leave out relevant pages. Filtered calls need an API that accepts these parameters. When the API refuses a call with a 400 and a reason, such as an unknown court id, the tool returns that reason instead of a generic request failure; other errors are handled as before. `firecrawl_search` with `categories: ["gov"]` is unchanged and does not take these filters.
-
-### Changed
-
-- The `firecrawl_search` description of `scrapeOptions` says it is opt-in: every web result is then fetched and billed as a scrape, so leave it unset unless the task needs the full text of a few results.
-- Server instructions and tool descriptions no longer warn that Alexandria needs an API key on a team with it enabled. Runtime credential and entitlement checks are unchanged, and a provider that requires accepted terms still points the user to the Firecrawl dashboard URL in its response.
-- `@modelcontextprotocol/sdk` moves from 1.29.0 to 1.32.1.
-
-### Fixed
-
-- `firecrawl_search` keeps its result under 900,000 bytes, text block and structured content together, for clients whose User-Agent names a platform that refuses tool results above 1 MB. A search with `scrapeOptions` could return several megabytes there and fail outright. When a result is over budget, every result's page content (`markdown`, `html`, `rawHtml`, `summary`, `description`, `links`, `images`) is cut to one shared length, the largest that fits; each cut text ends with a `[Truncated: ...]` line naming the URL to pass to `firecrawl_scrape`, the result gains a `truncated` field, and the response gains a `warning`. If even empty content does not fit, the lowest-ranked results are left out and the warning says how many. A result that already fits is returned unchanged, and every other client gets the same bytes as before.
-- The `firecrawl_scrape` sentence about provider discovery says again that it applies to authenticated sessions. Hosted keyless sessions list only `firecrawl_search`, `firecrawl_scrape` and `firecrawl_parse`, so they no longer read an unscoped pointer to `firecrawl_find_tools`.
-- A tool error carries `structuredContent` only when it matches the tool's declared `outputSchema`. Clients that validate structured content against that schema, such as those built on the official TypeScript SDK, now show the error message instead of failing with `Structured content does not match the tool's output schema`. The message text is unchanged.
-- `firecrawl_gov_search` refuses an argument it does not define, such as `yearFrom` or `court_type`, with a validation error that names it, as `/v2/search/gov` does. It used to drop the argument and run the search without that filter. The advertised input schema is unchanged; it already disallowed additional properties.
-
-## [3.33.4] - 2026-10-19
-
-### Changed
-
-- When use without an account reaches its daily limit, `firecrawl_search`, `firecrawl_scrape` and `firecrawl_parse` tell the agent to finish the task without Firecrawl and end its answer with one line for the user: `You've reached Firecrawl's daily limit without an account. Sign up free for 1,000 credits a month: <signup link>`. That line closes the message; the setup steps before it are unchanged. The previous text called the limit a rate limit and gave the agent no line to pass on. A 429 without a known reason keeps a generic message, since its cause may be transient.
-- The default server instructions, for sessions with and without a credential, now open with one sentence: if Firecrawl reports that credits ran out or the daily limit without an account was reached, end the final answer with the line it provides, link included. It comes first so clients that cut server instructions short still keep it; the rest of the instructions are unchanged.
-- The `firecrawl_search` description says when to use it: for current information, or to list businesses, people, products, jobs or events with websites, prices or contacts. The sentence pointing to the parameter descriptions is removed to stay inside the 2,048-character description budget. Behavior is unchanged.
-- The `firecrawl_scrape` description says when to use it: the user gives a URL or names a page or PDF and wants it read or summarized, or wants prices, specs, contact details or a table from it. Its Alexandria lines state what the `alexandria` argument does and that it needs an API key on a team with Alexandria enabled, instead of reading as access rules. Behavior is unchanged.
-
-## [3.33.3] - 2026-10-19
-
-### Changed
-
-- The `firecrawl` JS SDK dependency moves from 4.49.1 to 4.50.0. That release lets the SDK load in browser bundles and on Node 18 and 20, and makes v2 requests work on Cloudflare Workers; the server uses none of those paths, so it behaves the same on Node. The server still requires Node 22 or later because `mcp-proxy`'s `pipenet` dependency sets that floor; `undici` 7 alone would rule out Node 18.
-
-### Fixed
-
-- `firecrawl_crawl` with a wait keeps polling when a status read is rate limited (429), waiting the `Retry-After` time (seconds or an HTTP date, capped at 60 s) instead of failing, and reads result pages only once the crawl ends.
-- `firecrawl_crawl` relays the API's reason, status and code when the API refuses to start a crawl, instead of a generic request error.
-
-## [3.33.2] - 2026-10-19
-
-### Changed
-
-- The `firecrawl` JS SDK dependency moves from 4.49.0 to 4.49.1. That release changes only the SDK's package description, so the server behaves the same; the bump keeps the SDK pin at our latest release.
-
-## [3.33.1] - 2026-10-18
-
-### Changed
-
-- The `firecrawl` JS SDK dependency moves from 4.46.0 to 4.49.0. The SDK now keeps v1-style method calls working on the v2 client with a one-time deprecation warning; the server makes no such calls. A request the server does not stamp with its own origin carries the SDK's wrapper default, `js-sdk.firecrawl-mcp@<version>` when installed from npm, in place of `js-sdk@<version>`.
-- `firecrawl_search` reads an `includeDomains` or `excludeDomains` entry given as a URL that names only a host, such as `https://docs.firecrawl.dev/`, as that host. A URL with a path, query, fragment, port or credentials is still refused, since it would change the filter.
-- Tool arguments are normalized before validation, on every tool and surface. An optional parameter sent as `null` is treated as absent. A numeric string in a number parameter, such as `limit: "5"`, is read as a number and checked against the same bounds. A format or parser object the API accepts is read as the tool's own form: `{type: "markdown"}` as `"markdown"`, and `{type: "json", prompt, schema}`, `{type: "query", ...}`, `{type: "screenshot", ...}` or `{type: "pdf", maxPages}` as the format or parser plus its options field, when that field is not also set and the object carries only options that field declares.
-- `firecrawl_search` refuses `developer` or `gov` combined with another category before calling the API, with the API's reason instead of `Invalid request body`.
-
-### Unchanged
-
-- Tool definitions, descriptions and input schemas. Required parameters sent as `null`, out-of-range numbers, unknown formats and domain filters given as URLs with a path are still refused.
-
-## [3.33.0] - 2026-10-18
-
-### Added
-
-- A session's OAuth client id (`session.oauthClientId`) can name the integration. When the id is a metadata URL and the User-Agent names only an HTTP runtime or is missing, the origin uses the URL host as `mcp-oauth-<host>`, after a carried initialize name and before the `Origin` or `Referer` host. Shared static hosts (`github.io`, `gitlab.io`, `pages.dev`, `netlify.app`, `vercel.app`) add the first path segment. Firecrawl's own hosts name nothing. For an id that is not a URL, such as a dynamically registered client, `session.oauthClientName` (the registered client name) stamps `mcp-oauth-<name>` in the same position; SDK default names such as `mcp` are skipped.
-
-### Unchanged
-
-- Every origin a request stamped before keeps its value unless its User-Agent is a runtime or missing and the session carries an OAuth client id that names a product.
-
-## [3.32.0] - 2026-10-18
-
-### Added
-
-- `FIRECRAWL_INTEGRATION` sets the `integration` field on the API requests that accept it: scrape, batch scrape, crawl, map, search, extract, agent, parse, interact and feedback. Apps that launch the server, such as editor extensions, use it to tag their traffic, for example `FIRECRAWL_INTEGRATION=_zed`. Requests that already carry an `integration` keep it, and other endpoints, such as monitors, are unchanged. Unset or blank sends no field, as before.
-
-## [3.31.1] - 2026-10-18
-
-### Changed
-
-- The `firecrawl` JS SDK dependency moves from 4.42.0 to 4.46.0.
-
-## [3.31.0] - 2026-10-18
-
-### Added
-
-- The request origin can be named by the connection. An `X-Firecrawl-Origin` header stamps `mcp-<name>` ahead of every other signal.
-- When the User-Agent names only an HTTP runtime (`node`, `undici`, `python-httpx`, `Go-http-client` and similar) or is missing, the origin uses, in order, a client name an embedder recovered from an earlier `initialize` (`session.initializeClient`, stamped `mcp-<client>`), then the `Origin` or `Referer` host (`mcp-ref-<host>`), before falling back to `mcp-ua-<runtime>` as before. SDK default names such as `mcp` and local or IP-address hosts are skipped.
-- `firecrawl-mcp/server` exports `isRuntimeUserAgent`, `initializeClientSlug` and `DECLARED_ORIGIN_HEADER`.
-
-### Unchanged
-
-- Every origin a request stamped before keeps its value unless the request sends `X-Firecrawl-Origin`, or its User-Agent is a runtime and it carries one of the new signals.
-
-## [3.30.3] - 2026-10-16
-
-### Changed
-
-- Authenticated `firecrawl_search` always includes Alexandria. When `sources` is omitted it sends `["web", "alexandria"]` as before; when the caller passes sources without `alexandria`, such as `["web"]` or `["news"]`, `alexandria` is added and the requested sources are kept. `["alexandria"]` alone is unchanged. Keyless sessions, sessions without a credential, and `enterprise` searches with `zdr` or `anon` are unchanged, because the API refuses provider discovery there. If the API refuses discovery the caller did not ask for, the search retries on the requested sources alone.
-- Search tool descriptions and instructions describe the always-on behaviour in place of the `sources: ["web"]` opt-out.
-
-## [3.30.2] - 2026-10-15
-
-### Fixed
-
-- `firecrawl_search` relays the API's error message for every search. Searches with explicit sources that excluded `alexandria` (for example `["web"]`) previously surfaced only `Request failed with status code 402`, dropping the out-of-credits message and upgrade link. The fallback for an error without a message now reads `Firecrawl request failed (HTTP N)`.
-
-## [3.30.1] - 2026-10-14
-
-### Added
-
-- `firecrawl_find_tools` accepts `includeCosts`. When it is `true`, tool results carry per-capability credit prices as before, and `nextTool` arguments keep the flag. The server handles it locally and does not send it upstream.
-
-### Changed
-
-- Alexandria output omits per-capability credit prices by default. `creditsCost`, `perRecord`, `billing`, `recordsPerUnit` and `zeroDataRetentionCreditsCost` are dropped from `firecrawl_find_tools` items and related tools, from `data.tools` in `firecrawl_search` and URL-mode `firecrawl_scrape`, and from each Alexandria result entry. Execution request totals such as `data.creditsCost` are unchanged; the free `firecrawl_find_tools` response omits its zero total.
-- Hosted instructions say Alexandria execution is billed per capability, replacing "billed at the capability's listed price".
-
-## [3.30.0] - 2026-10-14
-
-### Added
-
-- `firecrawl-mcp/server` (unstable): `unstable_hooks.registerResources(registrar)` lets an embedder register MCP resources after the built-in tools. Resource definitions take a `uri`, `name`, optional `description` and `mimeType`, and a `load(session)` that returns one or more text or blob contents, each with optional `uri`, `mimeType` and `_meta` overrides. The `ResourceDefinition`, `ResourceContent` and `ResourceRegistrar` types are exported.
-- Tool definitions passed to `registerExtraTools` accept `icons` (`src`, optional `mimeType`, `sizes`, `theme`), which `tools/list` now sends. Built-in tools, resources and local stdio behaviour are unchanged.
-
-### Removed
-
-- The server no longer sends `X-Firecrawl-Agent-Hints: true` on its Firecrawl API requests and no longer relays the API's optional `agent_hints` field. `agent_hints` is removed from every tool's output schema, structured content and error payloads, and `ToolCallEvent` (passed to `onToolResult`) no longer has `agentHints`. The API no longer sends this field, so tool results are otherwise unchanged.
-- `firecrawl_search` no longer advertises or forwards the optional `objective` and `clientModel` inputs, on both the full and the search-only surface. Clients that still send them keep working: the values are ignored and not sent to `/v2/search`. `firecrawl_feedback` keeps its `objective` field.
-
-### Changed
-
-- The README's `CLOUD_SERVICE=true` and search-only sections are shortened into one section. Behaviour is unchanged.
-
-## [3.29.1] - 2026-10-09
-
-### Added
-
-- Scrape formats accept `images` for page image URLs, including the shared scrape options used by search, crawl, and browser interaction. Other formats are unchanged.
-
-### Removed
-
-- Hosted mode (`CLOUD_SERVICE=true`) no longer writes per-call `[MCP_ACTION]` and `[MCP_AGENT_HINTS]` log lines or posts action-log records (`FIRECRAWL_MCP_ACTION_LOG_URL`, `FIRECRAWL_MCP_ACTION_LOG_SECRET`). These modules are now maintained with the hosted deployment. The `onToolResult` hook is unchanged, so embedders can still observe tool calls.
-- The `/.well-known/openai-apps-challenge` route (`OPENAI_APPS_CHALLENGE_TOKEN`) is removed in every HTTP mode. Hosted `/ready` no longer checks deployment configuration: the primary HTTP listener's `/ready` now returns `{"ok":true}` in every mode, as it already did for self-hosted HTTP. The hosted search instance keeps FastMCP's own `/ready` response.
-- Hosted keyless admission is removed. With `CLOUD_SERVICE=true`, an HTTP request without a credential is now rejected with 401 like any other missing credential, instead of being admitted as a rate-limited keyless session; `KEYLESS_PROXY_SECRET` is no longer read and client IPs are no longer forwarded. A request with an invalid credential on the full endpoint is still admitted and every tool call returns the `CREDENTIAL_INVALID` recovery payload. The search-only and account profiles never admitted keyless sessions and are unchanged. Local keyless stdio (no `FIRECRAWL_API_KEY` and no `FIRECRAWL_API_URL`) is unchanged.
-- The service image files `docker/nginx.conf` and `docker/entrypoint.sh` are removed, along with the internal marker header and log line for their credential-in-path route (`X-Firecrawl-Key-Transport`, `[MCP_LEGACY_KEY_PATH]`). The standard `Dockerfile` image is unchanged.
-
-### Changed
-
-- `CLOUD_SERVICE=true` is documented as a hardened HTTP preset: streamable HTTP bound to `0.0.0.0`, a credential required on every request, safe mode, and upload-only file access. The account and search-only surfaces selected by `FASTMCP_ENDPOINT` are unchanged, and `npm run start:cloud` still starts the preset.
-
-## [3.29.0] - 2026-10-09
-
-### Added
-
-- Unstable library entry point `firecrawl-mcp/server`: `createFirecrawlMcpServer(options)` builds a server instance for embedding in another runtime, with extension hooks under `unstable_hooks` (`authenticate`, `wrapTool`, `onToolResult`, `instructions`, `registerExtraTools`, `outboundRequest`, `beforeKeylessRequest`, `toolFilter`, `configureHttp`, `oauth`) and its own type declarations, so embedders do not import `fastmcp`. The API may change in any release. The `firecrawl-mcp` CLI is unchanged.
-- `firecrawl-mcp/server` also exports the helpers the built-in tools use (credential recovery payloads, header and origin helpers, search field definitions, the search output schema, search request and Alexandria error helpers, the read-only `KEYLESS_TOOL_NAMES` set, and `structuredCompact`), so embedded tools and hooks can behave like the built-in ones. They are unstable too.
-- `firecrawl_gov_search` queries `/v2/search/gov`, an index of primary law and regulatory material from US federal, state, and local government sources (statutes, regulations, codes, court opinions, and other government publications). It takes `query` and an optional `k` (1 to 100) and returns ranked results with a position, title, URL, and matched snippet. It is registered on the full surface for authenticated sessions and on the search surface (`/v2/mcp-search`), whose fixed tool set grows to nine.
-- `firecrawl_agent` now exposes the optional `effort` (`low`, `medium`, `high`), `maxCredits`, and `strictConstrainToURLs` parameters that `POST /v2/agent` already accepts, and forwards them in the request body.
-- `firecrawl_agent` can continue a thread: it accepts `threadId` and `mode` (`"extract"` or `"chat"`) and forwards them to `POST /v2/agent` through the SDK. On a follow-up, omitted `mode`, `urls` and `schema` carry over from the previous turn. `firecrawl_agent_status` now keeps `message` and `suggestions` in its structured content, next to `threadId` and `threadTurn`.
-- `firecrawl_agent` accepts an `exchange` object that mirrors the API's (`enabled`, `toolkits` (at most 5), `maxCalls`, `requireApproval`, `approve: { approvalId, callIds?, always? }`, `decline: { approvalId }`, `onTermsRequired`) and forwards it to `POST /v2/agent` through the SDK. `exchange.onTermsRequired` (`"skip"` or `"ask"`) controls Alexandria providers whose data terms the team has not accepted; they are never called. After an ask-mode terms offer and the user's explicit consent to `terms/accept`, a caller answers the offer on the same thread with `exchange.approve: { approvalId }` (or `exchange.decline`) instead of starting over. `approve` and `decline` require `threadId` and cannot be sent together, and `exchange.requireApproval` requires `mode: "chat"` on the same call. There is no auto-accept. `firecrawl_agent_status` now keeps `exchange` (including `skippedProviders` and `requiresAction`, whose provider `digest` is `string | null` and always present) and `pendingApproval` in its structured content.
-
-- `firecrawl_agent_status` flags a run that stopped at its credit limit. When the API reports `status: "failed"` with `stopReason: "credit_limit_reached"`, the text result starts with a plain notice: the run hit `maxCredits`, `partial` (when present) is an incomplete best-effort result and whether it matches the requested schema, the agent's `message`, and how to continue (a follow-up on the same `threadId`, or a new run with a higher `maxCredits`). Structured content keeps `partial`, `partialSchemaValid` and `stopReason` and adds the same `notice`. Every other status is returned unchanged.
-
-### Changed
-
-- The `ghcr.io/firecrawl/firecrawl-mcp-server` container image now packages the standard server: stdio by default, Streamable HTTP with `HTTP_STREAMABLE_SERVER=true` on `PORT` (default `3000`), entrypoint `node dist/index.js`, running as the non-root `node` user. Earlier `latest` builds ran a deployment-specific image listening on port `8080`; if you ran that image, update your port mapping and configuration. Images are tagged `latest`, `v<package version>` and `sha-<commit sha>`, and the `firecrawl-mcp-server-alpha` image is no longer published. See "Running with Docker" in the README.
-- `tools/list` now sends each tool's top-level `title` (MCP 2025-06-18), copied from `annotations.title`. The title wording is unchanged. Clients that read only the top-level field, such as Codex's tool search, now see the same display names.
-- The npm package now bundles the pnpm-patched fastmcp. npm does not apply pnpm patches, so `npx firecrawl-mcp` installs were loading unpatched fastmcp from the registry, without the top-level titles or the `canList` and `beforeValidate` hooks. fastmcp's runtime imports (`@modelcontextprotocol/sdk`, `fuse.js`, `hono`, `mcp-proxy`, `undici`, `uri-templates`, `xsschema`) are now direct dependencies so they resolve under pnpm's non-hoisted layout too.
-- Keyless recovery messages now link to the caller's own signup link, `https://firecrawl.dev/k/<token>` (a 12-character encrypted token), instead of `/app/api-keys`. The API issues the link (the `signup_url` of a keyless 429, or `signupUrl` from the eligibility check, which the server now also asks for when a keyless session calls an account-only tool) and the site decrypts it to MCP keyless attribution. When the API can't give one it sends the regular keyless signup link, which is relayed as is; with no API link at all the message uses the regular MCP signup link (`signin?utm_source=keyless&utm_medium=mcp`). Recovery payloads carry the link as `signup_url`. Signed-in users who open it land on the API keys page.
-- The search surface (`/v2/mcp-search`) now exposes `firecrawl_find_tools` and `firecrawl_scrape` alongside its six search tools, so agents can execute the Alexandria providers that `firecrawl_search` already returns. Both carry surface-scoped descriptions that name only tools registered on that surface, and Alexandria results there omit the `firecrawl_feedback` pointer. See docs/search-profile.md.
-
-### Fixed
-
-- Hosted OAuth reuses a token's introspection answer for up to 60 seconds, capped by the token's expiry, and 10 seconds for an inactive answer. Concurrent requests with one token share a single introspection call, and failed introspections are never cached. This keeps each node under the issuer's per-IP rate limit, which was turning bursts into `Firecrawl credential validation is temporarily unavailable`. A revoked token can keep working for up to 60 seconds on a pod that cached it. Set `FIRECRAWL_OAUTH_INTROSPECT_CACHE_TTL_MS=0` to turn the cache off. `[MCP_CREDENTIAL_VALIDATION]` records now include `edge_mitigation` (`deny`, `challenge`, `rate_limit` or `other`) when the edge firewall blocked the introspection.
-- `firecrawl_search` on both surfaces now forwards `includeDomains` and `excludeDomains` to `/v2/search` as body fields instead of rewriting the query with `site:` operators, so the API's domain enforcement applies to MCP callers.
-
-## [3.25.0] - Unreleased
-
-### Added
-
-- Alexandria discovery through `firecrawl_search` with `sources: ["alexandria"]` or `sources: [{ "type": "alexandria" }]`. Both profiles normalize the legacy `exchange` source to `alexandria` and return compact tool suggestions by default in `data.tools` with `creditsUsed` preserved.
-- `firecrawl_find_tools` on the full surface provides category browsing, compact provider tools, selected full contracts, URL lookup and `nextTool` navigation.
-- `firecrawl_scrape` executes one or up to ten calls using `alexandria: [{ provider, capability, options }]` instead of `url`. Results are returned as `{ success, scrape_id, requestId, data: { alexandria, creditsCost } }`. Errors preserve their code and available charge ID. Keyless sessions receive `Alexandria requires an API key on a team with Alexandria access`.
-- Provider terms are read and accepted through nested `firecrawl_scrape` capabilities after a blocked request. Acceptance requires the reviewed version and digest, explicit user authorization and `confirmed: true`.
-- Successful large Alexandria results use a retained-result handoff above 20,000 estimated tokens when remote access is verified.
-
-## [3.21.4] - 2026-06-23
-
-### Added
-
-- `firecrawl_parse` now works on the remote hosted MCP server (`CLOUD_SERVICE`), not just local mode. Because the hosted server cannot read the caller's filesystem, hosted parse uses a two-call flow: the first call (`filePath`) returns a short-lived signed upload command plus a `nextToolCall` carrying an `uploadRef`; after the bytes are uploaded, the second call (`uploadRef`) parses the file server-side. The generated upload command never includes your Firecrawl API key, and the flow also works on the keyless remote URL.
-
-## [3.20.2] - 2026-06-01
-
-### Added
-
-- Added `redactPII` to scrape, parse, and nested scrape option schemas so MCP callers can request PII redaction with a single flag.
-
-## [3.20.1] - 2026-05-28
-
-### Fixed
-
-- Fix stdio transport regression introduced in 3.18.0 where every tool call
-  failed with `Unauthorized: API key is required when not using a self-hosted
-  instance` even when `FIRECRAWL_API_KEY` was set. The OAuth refactor in 3.18.0
-  made the `authenticate` callback unconditionally read `request.headers`, but
-  `firecrawl-fastmcp` invokes `authenticate(undefined)` for stdio (there is no
-  HTTP request context). The resulting `TypeError` was swallowed by FastMCP,
-  leaving the session unauthenticated. Added a null guard so env-var
-  credentials (`FIRECRAWL_API_KEY` / `FIRECRAWL_OAUTH_TOKEN`) are honored on
-  stdio again.
-
-## [3.19.1] - 2026-05-27
-
-### Changed
-
-- Refined monitor goal guidance for meaningful-change monitoring.
-- Documented `isMeaningful`, `judgment`, and `meaningfulChanges` monitor results.
-
-## [3.19.0] - 2026-05-25
-
-### Added
-
-- Added a simplified `firecrawl_monitor_create` path using `page` or `pages` plus `goal`.
-- Added monitor check status filtering to `firecrawl_monitor_checks`.
-
-### Changed
-
-- Updated monitor tool guidance to prefer goal-based meaningful-change monitoring and document `judgment` results.
-
-## [1.7.0] - 2025-03-18
-
-### Fixed
-
-- Critical bugfix for stdio transport hanging issues with Python clients
-- Implemented transport-aware logging that directs logs to stderr when using stdio transport
-- Resolves issue #22 where Python clients would hang during initialization or tool execution
-- Improves compatibility with non-JavaScript MCP clients
-
-## [1.2.4] - 2024-02-05
-
-### Added
-
-- Environment variable support for all configuration options
-- Detailed configuration documentation in README
-
-### Changed
-
-- Made retry and credit monitoring settings configurable via environment variables:
-  - `FIRECRAWL_RETRY_MAX_ATTEMPTS`
-  - `FIRECRAWL_RETRY_INITIAL_DELAY`
-  - `FIRECRAWL_RETRY_MAX_DELAY`
-  - `FIRECRAWL_RETRY_BACKOFF_FACTOR`
-  - `FIRECRAWL_CREDIT_WARNING_THRESHOLD`
-  - `FIRECRAWL_CREDIT_CRITICAL_THRESHOLD`
-- Enhanced configuration examples with detailed comments and use cases
-- Improved documentation for retry behavior and credit monitoring
-
-### Documentation
-
-- Added comprehensive configuration examples for both cloud and self-hosted setups
-- Added detailed explanations of retry behavior with timing examples
-- Added credit monitoring threshold explanations
-- Updated Claude Desktop configuration documentation
-
-## [1.2.3] - 2024-02-05
-
-### Changed
-
-- Removed redundant batch configuration to rely on Firecrawl library's built-in functionality
-- Simplified batch processing logic by leveraging library's native implementation
-- Optimized parallel processing and rate limiting handling
-- Reduced code complexity and potential configuration conflicts
-
-### Technical
-
-- Removed custom `CONFIG.batch` settings (`maxParallelOperations` and `delayBetweenRequests`)
-- Simplified batch operation processing to use library's built-in batch handling
-- Updated server startup logging to remove batch configuration references
-- Maintained credit usage tracking and error handling functionality
-
-## [1.2.2] - 2025-02-05
-
-### Fixed
-
-- Resolved unused interface warnings for ExtractParams and ExtractResponse
-- Improved type safety in extract operations
-- Fixed type casting issues in API responses
-
-### Changed
-
-- Improved type guards for better type inference
-- Enhanced error messages for configuration validation
-
-## [1.2.0] - 2024-01-03
-
-### Added
-
-- Implemented automatic retries with exponential backoff for rate limits
-- Added queue system for batch operations with parallel processing
-- Integrated credit usage monitoring with warning thresholds
-- Enhanced content validation with configurable criteria
-- Added comprehensive logging system for operations and errors
-- New search tool (`firecrawl_search`) for web search with content extraction
-- Support for self-hosted Firecrawl instances via optional API URL configuration
-  - New `FIRECRAWL_API_URL` environment variable
-  - Automatic fallback to cloud API
-  - Improved error messages for self-hosted instances
-
-### Changed
-
-- Improved error handling for HTTP errors including 404s
-- Enhanced URL validation before scraping
-- Updated configuration with new retry and batch processing options
-- Optimized rate limiting with automatic backoff strategy
-- Improved documentation with new features and examples
-- Added detailed self-hosted configuration guide
-
-### Fixed
-
-- Rate limit handling in batch operations
-- Error response formatting
-- Type definitions for response handlers
-- Test suite mock responses
-- Error handling for invalid search queries
-- API configuration validation
-
-## [1.0.1] - 2023-12-03
-
-### Added
-
-- Initial release with basic scraping functionality
-- Support for batch scraping
-- URL discovery and crawling capabilities
-- Rate limiting implementation
