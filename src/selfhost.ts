@@ -6,6 +6,7 @@ import {
   type SessionData,
   type ToolDefinition,
 } from './server.js';
+import packageMetadata from '../package.json';
 import catalogue from './selfhost-catalogue.json';
 
 type Operation = (typeof catalogue.operations)[number];
@@ -480,7 +481,7 @@ export function createSelfHostedServer(
           c.json({
             ok: true,
             profile: 'selfhost-api-parity',
-            upstream: '3.40.0',
+            upstream: packageMetadata.version,
             operations: operations.length,
           })
         );
